@@ -1,5 +1,23 @@
-// Keep full precision for the threshold. Exactly 15% is still usable.
-function select(windows) {
+export const DEFAULT_LIMIT = 15;
+
+const invalidLimit = () => new Error('预警线需为大于 0 且小于 100 的数字（例如 15）。');
+
+export function parseLimit(value) {
+  let text = value;
+  if (typeof text === 'string') {
+    text = text.trim();
+    if (text.endsWith('%')) text = text.slice(0, -1).trim();
+  }
+  if (typeof text !== 'number' && typeof text !== 'string') throw invalidLimit();
+  if (typeof text === 'string' && !/^\d+(?:\.\d+)?$/.test(text)) throw invalidLimit();
+  const number = typeof text === 'number' ? text : Number(text);
+  if (!Number.isFinite(number) || number <= 0 || number >= 100) throw invalidLimit();
+  return number;
+}
+
+// Keep full precision for the threshold. Exactly the threshold is still usable.
+export function select(windows, threshold = DEFAULT_LIMIT) {
+  threshold = parseLimit(threshold);
   const fiveHour = windows.filter(item => item.window === '5h');
   const candidates = fiveHour.length ? fiveHour : windows;
   if (!candidates.length || candidates.some(({ remainingPercent: n }) =>
@@ -7,20 +25,20 @@ function select(windows) {
     throw new Error('未取得有效的订阅额度，请检查登录状态与 CLI 版本。');
   }
   const limit = candidates.reduce((a, b) => a.remainingPercent <= b.remainingPercent ? a : b);
-  return { action: limit.remainingPercent < 15 ? 'handoff' : 'continue', ...limit };
+  return { action: limit.remainingPercent < threshold ? 'handoff' : 'continue', threshold, ...limit };
 }
 
-export function codexLimit(result) {
+export function codexLimit(result, threshold = DEFAULT_LIMIT) {
   const limits = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits;
   const windows = [limits?.primary, limits?.secondary].filter(Boolean);
   return select(windows.map(({ windowDurationMins: minutes, usedPercent, resetsAt }) => ({
     window: minutes === 300 ? '5h' : minutes === 10080 ? 'weekly' : minutes ? `${minutes}m` : 'unspecified',
     remainingPercent: Number.isFinite(usedPercent) ? 100 - usedPercent : NaN,
     resetAt: Number.isFinite(resetsAt) ? new Date(resetsAt * 1000).toISOString() : null,
-  })));
+  })), threshold);
 }
 
-export function agyLimit(result, group) {
+export function agyLimit(result, group, threshold = DEFAULT_LIMIT) {
   const groups = result?.command?.data?.groups;
   if (!Array.isArray(groups) || (result.status && result.status !== 'SUCCESS')) {
     throw new Error('agy 未返回订阅额度，请检查登录状态与 agy usage --json。');
@@ -42,5 +60,60 @@ export function agyLimit(result, group) {
     }
   }
   if (group && !windows.length) throw new Error('未匹配到 agy 额度组，请核对组名。');
-  return select(windows);
+  return select(windows, threshold);
+}
+
+function optionalPercent(object, field) {
+  const value = object[field];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' && typeof value !== 'string') invalidDevinField();
+  if (typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value)) invalidDevinField();
+  const number = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(number) || number < 0 || number > 100) invalidDevinField();
+  return number;
+}
+
+function optionalResetAt(object, field) {
+  const value = object[field];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' && typeof value !== 'string') invalidDevinField();
+  if (typeof value === 'string' && !/^\d+$/.test(value)) invalidDevinField();
+  const seconds = typeof value === 'number' ? value : Number(value);
+  if (!Number.isSafeInteger(seconds) || seconds < 0) invalidDevinField();
+  return new Date(seconds * 1000).toISOString();
+}
+
+function invalidDevinField() {
+  throw new Error('Devin 返回的额度字段无效，请检查 CLI 版本。');
+}
+
+export function devinLimit(result, threshold = DEFAULT_LIMIT) {
+  const planStatus = result?.userStatus?.planStatus;
+  if (!planStatus || typeof planStatus !== 'object') {
+    throw new Error('Devin 未返回订阅额度，请检查登录状态。');
+  }
+  const planInfo = planStatus.planInfo && typeof planStatus.planInfo === 'object' ? planStatus.planInfo : {};
+  if (typeof planInfo.billingStrategy === 'string' && planInfo.billingStrategy &&
+      planInfo.billingStrategy !== 'BILLING_STRATEGY_QUOTA') {
+    throw new Error('当前 Devin 账户不是按额度窗口计费，无法读取剩余额度百分比。');
+  }
+  const quotaField = field => planInfo[field] !== undefined ? planInfo[field] : planStatus[field];
+  const quotaObject = new Proxy({}, { get: (_, field) => quotaField(field) });
+  const windows = [];
+  if (quotaField('hideDailyQuota') !== true) {
+    const remainingPercent = optionalPercent(quotaObject, 'dailyQuotaRemainingPercent');
+    const resetAt = optionalResetAt(quotaObject, 'dailyQuotaResetAtUnix');
+    if (remainingPercent !== null || resetAt !== null) {
+      windows.push({ window: 'daily', remainingPercent: remainingPercent ?? 0, resetAt });
+    }
+  }
+  if (quotaField('hideWeeklyQuota') !== true) {
+    const remainingPercent = optionalPercent(quotaObject, 'weeklyQuotaRemainingPercent');
+    const resetAt = optionalResetAt(quotaObject, 'weeklyQuotaResetAtUnix');
+    if (remainingPercent !== null || resetAt !== null) {
+      windows.push({ window: 'weekly', remainingPercent: remainingPercent ?? 0, resetAt });
+    }
+  }
+  if (!windows.length) throw new Error('Devin 未返回可用的日/周额度窗口，请检查订阅类型与登录状态。');
+  return select(windows, threshold);
 }

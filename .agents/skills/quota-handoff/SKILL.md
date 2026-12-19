@@ -1,6 +1,6 @@
 ---
 name: quota-handoff
-description: 每完成一个可独立验证的小任务，或新会话发现 .docs/handoff.md 时使用。查询当前 Codex 或 agy 订阅额度，低于 15% 时停止后续任务并交接。
+description: 每完成一个可独立验证的小任务，或新会话发现 .docs/handoff.md 时使用。查询当前 Codex、agy 或 Devin 订阅额度，低于配置的预警线时停止后续任务并交接。
 ---
 
 # 额度感知与交接
@@ -14,14 +14,15 @@ description: 每完成一个可独立验证的小任务，或新会话发现 .do
 ```sh
 node .agents/skills/quota-handoff/scripts/check.mjs codex
 node .agents/skills/quota-handoff/scripts/check.mjs agy
+node .agents/skills/quota-handoff/scripts/check.mjs devin
 ```
 
-agy 已知模型时在命令末尾加额度组，Gemini 用 `gemini`，Claude 或 GPT 用 `3p`，也可传完整组名。未知组时不加参数，取各组中最少的剩余额度。优先判断 5 小时窗口，没有时取其他窗口的最低值。
+agy 已知模型时在命令末尾加额度组，Gemini 用 `gemini`，Claude 或 GPT 用 `3p`，也可传完整组名。未知组时不加参数，取各组中最少的剩余额度。优先判断 5 小时窗口，没有时取其他窗口的最低值。Devin 使用官方 CLI 的只读本地登录凭据查询日/周额度窗口，仅支持按额度窗口计费的订阅。
 
-读取标准输出的 JSON，即使退出码非零也要检查 `action`。
+预警线由 `.agents/skills/quota-handoff/config.json` 的 `limit` 百分比控制，默认 15。项目内可用 `agent-workflow limit [数值]` 查看或修改。读取标准输出的 JSON，即使退出码非零也要检查 `action`。
 
-- `continue`（0）剩余至少 15%，可继续本轮已授权工作。
-- `handoff`（15）立即停止后续任务，按下节交接。不要启动新验证或等待重置。
+- `continue`（0）剩余不低于预警线，可继续本轮已授权工作。
+- `handoff`（15）剩余低于预警线，立即停止后续任务，按下节交接。不要启动新验证或等待重置。
 - `unknown`（2）或脚本无法启动时，核对客户端、登录及网络后重试一次。仍失败就明确告知用户额度未知，记录到进度中，不编造数值或切换账户。已有待接手文档时保留暂停状态，其他情况按原任务推进。
 
 ## 写交接

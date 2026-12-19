@@ -5,11 +5,22 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { initialize, validRemote } from '../src/project.mjs';
+import {
+  getProjectLimit,
+  initialize,
+  inspectAgents,
+  REPO_URL,
+  setProjectLimit,
+  updateGlobal,
+  updateProject,
+  validRemote,
+} from '../src/project.mjs';
+import { documents } from '../src/documents.mjs';
 
 const bin = fileURLToPath(new URL('../bin/agent-workflow.mjs', import.meta.url));
 const origin = 'https://example.org/team/project.git';
 const skill = '.agents/skills/quota-handoff';
+const resources = ['SKILL.md', 'agents/openai.yaml', 'scripts/check.mjs', 'scripts/clients.mjs', 'scripts/limits.mjs'];
 
 function sandbox(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'workflow test-'));
@@ -19,6 +30,10 @@ function sandbox(t) {
     git: (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim(),
     run: (input, ...args) => spawnSync(process.execPath, [bin, ...args], { input, cwd, encoding: 'utf8' }),
     read: path => readFileSync(join(cwd, path), 'utf8'),
+    write: (path, text) => {
+      mkdirSync(dirname(join(cwd, path)), { recursive: true });
+      writeFileSync(join(cwd, path), text);
+    },
     has: path => existsSync(join(cwd, path)),
   };
 }
@@ -29,20 +44,22 @@ test('default setup is usable without git, and can restore a missing helper with
   assert.equal(result.status, 0, result.stderr);
   assert.ok(!has('.git') && !has('.docs/tasks') && !has('.docs/handoff.md'));
   assert.match(read('AGENTS.md'), /Git 由用户管理/);
-  assert.match(read('AGENTS.md'), /\.docs\/handoff\.md/);
-  assert.match(read(skill + '/SKILL.md'), /name: quota-handoff/);
+  assert.match(read('AGENTS.md'), /无 5 小时窗口时看其他窗口最低值/);
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 15);
   const script = skill + '/scripts/limits.mjs';
   writeFileSync(join(cwd, '.docs/progress.md'), '已验证的实际成果');
   rmSync(join(cwd, script));
   assert.deepEqual(initialize(cwd).created, [script]);
   assert.equal(read('.docs/progress.md'), '已验证的实际成果');
-  assert.deepEqual(initialize(cwd), { changes: [], created: [] });
+  assert.deepEqual(initialize(cwd), { created: [], updated: [], skipped: [], changes: [] });
 });
 
-test('local-only prompts skip the remote URL, initialize git, and leave the index empty', t => {
+test('local-only prompts use lowercase y/n, skip the remote URL, initialize git, and leave the index empty', t => {
   const { run, git, read, has } = sandbox(t);
-  const result = run('y\nn\nn\n', 'init');
+  const result = run('Y\nNO\nn\n\n', 'init');
   assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /\[y\/n\]/);
+  assert.doesNotMatch(result.stdout, /\[y\/N\]/);
   assert.doesNotMatch(result.stdout, /origin/);
   assert.equal(git('rev-parse', '--is-inside-work-tree'), 'true');
   assert.equal(git('remote'), '');
@@ -54,7 +71,7 @@ test('local-only prompts skip the remote URL, initialize git, and leave the inde
 test('interactive retries invalid answers and writes a consistent remote + task notes project', t => {
   const { run, git, read, cwd } = sandbox(t);
   const url = 'git@example.org:team/project.git';
-  const result = run('maybe\n是\ny\ninvalid\n' + url + '\ny\n');
+  const result = run('maybe\n是\nYES\ninvalid\n' + url + '\ny\n\n');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(git('remote', 'get-url', '--push', 'origin'), url);
   assert.ok(read('AGENTS.md').includes(url));
@@ -67,7 +84,96 @@ test('interactive retries invalid answers and writes a consistent remote + task 
   assert.equal(run('', '--tasks', '--remote', url).status, 0);
 });
 
-test('no partial setup on EOF or a conflicting file, even with git enabled', t => {
+test('interactive limit accepts numbers or percent input and retries invalid values', t => {
+  for (const answer of ['10', '10%']) {
+    const { run, read } = sandbox(t);
+    const result = run(`n\nn\n0\n100\nabc\n${answer}\n`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /预警线需为大于 0 且小于 100/);
+    assert.equal(JSON.parse(read(skill + '/config.json')).limit, 10);
+    assert.match(read('AGENTS.md'), /低于 10% 时停止后续任务/);
+  }
+});
+
+test('non-interactive init --limit writes config and generated AGENTS.md', t => {
+  const { run, read } = sandbox(t);
+  const result = run('', '-y', '--limit', '10');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 10);
+  assert.match(read('AGENTS.md'), /低于 10% 时停止后续任务/);
+  const bad = sandbox(t).run('', '-y', '--limit', '100');
+  assert.equal(bad.status, 1);
+});
+
+test('existing AGENTS.md supports interactive overwrite, append and skip', t => {
+  for (const [answer, expectation] of [
+    ['1', 'overwrite'], ['2', 'append'], ['3', 'skip'], ['', 'skip'],
+    ['O', 'overwrite'], ['A', 'append'], ['S', 'skip'],
+    ['o', 'overwrite'], ['a', 'append'], ['s', 'skip'],
+    ['覆盖', 'overwrite'], ['追加', 'append'], ['跳过', 'skip'],
+  ]) {
+    const { run, read, cwd } = sandbox(t);
+    writeFileSync(join(cwd, 'AGENTS.md'), '已有规则\r\n');
+    const result = run(`n\nn\n\n${answer}\n`);
+    assert.equal(result.status, 0, answer + ': ' + result.stderr);
+    assert.match(result.stdout, /请选择 \[1\/2\/3\]/);
+    const text = read('AGENTS.md');
+    if (expectation === 'overwrite') {
+      assert.ok(!text.includes('已有规则'));
+      assert.match(text, /# AI 协作约定/);
+    } else if (expectation === 'append') {
+      assert.ok(text.startsWith('已有规则\n\n# AI 协作约定'));
+    } else {
+      assert.equal(text, '已有规则\r\n');
+    }
+  }
+});
+
+test('existing AGENTS.md supports --agents and invalid interactive input retries', t => {
+  const first = sandbox(t);
+  writeFileSync(join(first.cwd, 'AGENTS.md'), '自定义');
+  const overwritten = first.run('', '-y', '--agents', 'OVERWRITE');
+  assert.equal(overwritten.status, 0, overwritten.stderr);
+  assert.ok(!first.read('AGENTS.md').includes('自定义'));
+
+  writeFileSync(join(first.cwd, 'AGENTS.md'), '自定义');
+  const appended = first.run('', '-y', '--agents', '追加');
+  assert.equal(appended.status, 0, appended.stderr);
+  assert.ok(first.read('AGENTS.md').startsWith('自定义\n\n# AI 协作约定'));
+
+  writeFileSync(join(first.cwd, 'AGENTS.md'), '自定义');
+  const skipped = first.run('', '-y', '--agents', 'skip');
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.equal(first.read('AGENTS.md'), '自定义');
+
+  const retry = sandbox(t);
+  writeFileSync(join(retry.cwd, 'AGENTS.md'), '自定义');
+  const prompted = retry.run('n\nn\n\nbad\n1\n');
+  assert.equal(prompted.status, 0, prompted.stderr);
+  assert.match(prompted.stdout, /请输入 1（覆盖）、2（追加）或 3（跳过）/);
+  assert.ok(!retry.read('AGENTS.md').includes('自定义'));
+});
+
+test('invalid non-interactive remote fails before any existing AGENTS.md prompt', t => {
+  const { cwd, run } = sandbox(t);
+  writeFileSync(join(cwd, 'AGENTS.md'), '已有规则');
+  const result = run('1\n', '--remote', 'not-a-url');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /请输入有效的 HTTPS 或 SSH 仓库地址/);
+  assert.doesNotMatch(result.stdout, /请选择 \[1\/2\/3\]/);
+});
+
+test('EOF at the existing AGENTS.md prompt leaves zero partial files or git changes', t => {
+  const { cwd, run, read } = sandbox(t);
+  writeFileSync(join(cwd, 'AGENTS.md'), '已有规则');
+  const result = run('n\nn\n\n');
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /请选择 \[1\/2\/3\]/);
+  assert.equal(read('AGENTS.md'), '已有规则');
+  assert.deepEqual(readdirSync(cwd), ['AGENTS.md']);
+});
+
+test('no partial setup on early EOF or a conflicting file in non-interactive use', t => {
   const { cwd, run, read } = sandbox(t);
   assert.equal(run('y\ny\n').status, 1);
   assert.deepEqual(readdirSync(cwd), []);
@@ -101,6 +207,200 @@ test('refuses a nested project, conflicting origin or additional push destinatio
   assert.throws(() => initialize(cwd, { remote: origin }), /origin/);
   assert.equal(git('remote', 'get-url', '--push', 'origin'), other);
   assert.ok(!has('AGENTS.md'));
+});
+
+test('limit command queries and updates config.json and AGENTS.md', t => {
+  const { cwd, run, read } = sandbox(t);
+  assert.equal(run('', '-y').status, 0);
+  let result = run('', 'limit', '10');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /已将额度预警线设置为 10%/);
+  assert.match(result.stdout, new RegExp(`已更新 ${skill.replaceAll('/', '\\/')}`));
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 10);
+  assert.match(read('AGENTS.md'), /低于 10% 时停止后续任务/);
+
+  result = run('', 'limit', '12.5%');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 12.5);
+  assert.match(read('AGENTS.md'), /低于 12\.5% 时停止后续任务/);
+
+  result = run('', 'limit');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /当前额度预警线为 12\.5%/);
+  assert.match(result.stdout, /agent-workflow limit <数值>/);
+
+  for (const value of ['0', '100', 'abc']) {
+    assert.equal(run('', 'limit', value).status, 1, value);
+  }
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 12.5);
+  assert.deepEqual(setProjectLimit(cwd, 12.5).updated, [skill + '/config.json']);
+});
+
+test('limit command works when AGENTS.md was custom reworded and errors without skill', t => {
+  const { cwd, run, read } = sandbox(t);
+  assert.equal(run('', '-y').status, 0);
+  writeFileSync(join(cwd, 'AGENTS.md'), '完全自定义，没有标准预警句');
+  const result = run('', 'limit', '20');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 20);
+  assert.equal(read('AGENTS.md'), '完全自定义，没有标准预警句');
+  writeFileSync(join(cwd, 'AGENTS.md'), '自定义：低于 33% 时停止后续任务');
+  assert.equal(run('', 'limit', '18').status, 0);
+  assert.match(read('AGENTS.md'), /低于 18% 时停止后续任务/);
+  assert.equal(getProjectLimit(cwd), 18);
+
+  const empty = sandbox(t);
+  const missing = empty.run('', 'limit', '10');
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /未检测到 quota-handoff/);
+  assert.throws(() => setProjectLimit(empty.cwd, 10), /未检测到 quota-handoff/);
+});
+
+test('update --local-only skips a directory without the skill and creates nothing', t => {
+  const { cwd, run } = sandbox(t);
+  const result = run('', 'update', '--local-only');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /跳过当前目录更新/);
+  assert.deepEqual(readdirSync(cwd), []);
+});
+
+test('updateProject on an up-to-date project reports no work, and invalid update agents fails before global update', t => {
+  const { cwd } = sandbox(t);
+  initialize(cwd);
+  const result = updateProject(cwd);
+  assert.equal(result.installed, true);
+  assert.deepEqual({ created: result.created, updated: result.updated, skipped: result.skipped }, {
+    created: [], updated: [], skipped: [],
+  });
+
+  const invalid = sandbox(t).run('', 'update', '--agents', 'invalid');
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /--agents 仅支持/);
+  assert.doesNotMatch(invalid.stdout, /正在从 Git 仓库更新全局/);
+});
+
+test('update --local-only upgrades a v1 layout and backfills config.json with the inferred limit', t => {
+  const { cwd, run, read, has } = sandbox(t);
+  assert.equal(run('', '-y', '--limit', '12').status, 0);
+  rmSync(join(cwd, skill, 'config.json'));
+  writeFileSync(join(cwd, 'AGENTS.md'), read('AGENTS.md').replace('（无 5 小时窗口时看其他窗口最低值）', ''));
+  const result = run('1\n', 'update', '--local-only');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /请选择 \[1\/2\/3\]/);
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 12);
+  assert.ok(has('AGENTS.md'));
+  assert.match(read('AGENTS.md'), /无 5 小时窗口时看其他窗口最低值/);
+  assert.match(read('AGENTS.md'), /低于 12% 时停止后续任务/);
+});
+
+test('update --local-only replaces skill files, preserves project docs and detected settings', t => {
+  const { cwd, run, read, git } = sandbox(t);
+  assert.equal(run('', '--git', '--remote', origin, '--tasks', '--limit', '20').status, 0);
+  const customConfig = '{\n  "limit": 10,\n  "projectNote": "保留"\n}\n';
+  writeFileSync(join(cwd, skill, 'config.json'), customConfig);
+  writeFileSync(join(cwd, 'AGENTS.md'), read('AGENTS.md').replace('低于 20%', '低于 10%') + '\n本地补充规则\n');
+  for (const name of resources) writeFileSync(join(cwd, skill, name), '本地修改');
+  writeFileSync(join(cwd, '.docs/progress.md'), '项目自己的进度');
+  writeFileSync(join(cwd, '.docs/tasks/template.md'), '项目自己的模板');
+  writeFileSync(join(cwd, '.docs/handoff.md'), '项目自己的交接');
+
+  const result = run('1\n', 'update', '--local-only');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /请选择 \[1\/2\/3\]/);
+  for (const name of resources) {
+    const original = readFileSync(join(process.cwd(), skill, name), 'utf8').replaceAll('\r\n', '\n');
+    assert.equal(read(skill + '/' + name), original, name);
+  }
+  assert.equal(read(skill + '/config.json'), customConfig);
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 10);
+  assert.equal(read('.docs/progress.md'), '项目自己的进度');
+  assert.equal(read('.docs/tasks/template.md'), '项目自己的模板');
+  assert.equal(read('.docs/handoff.md'), '项目自己的交接');
+  const agents = read('AGENTS.md');
+  assert.ok(agents.includes(origin));
+  assert.match(agents, /低于 10% 时停止后续任务/);
+  assert.match(agents, /任务模板/);
+  assert.ok(!agents.includes('本地补充规则'));
+  assert.equal(git('remote', 'get-url', 'origin'), origin);
+});
+
+test('update --local-only honors --agents skip without prompting', t => {
+  const { cwd, run, read } = sandbox(t);
+  assert.equal(run('', '-y').status, 0);
+  writeFileSync(join(cwd, 'AGENTS.md'), '完全自定义');
+  writeFileSync(join(cwd, skill, 'scripts/check.mjs'), '本地修改');
+  rmSync(join(cwd, skill, 'scripts/clients.mjs'));
+  const result = run('', 'update', '--local-only', '--agents', 'SKIP');
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /请选择/);
+  assert.equal(read('AGENTS.md'), '完全自定义');
+  assert.match(read(skill + '/scripts/check.mjs'), /readDevin/);
+  assert.match(read(skill + '/scripts/clients.mjs'), /parseDevinCredentials/);
+});
+
+test('updateProject error strategy is atomic when AGENTS.md differs', t => {
+  const { cwd, read } = sandbox(t);
+  initialize(cwd);
+  writeFileSync(join(cwd, skill, 'SKILL.md'), '本地修改');
+  writeFileSync(join(cwd, 'AGENTS.md'), '自定义');
+  assert.throws(() => updateProject(cwd), /AGENTS\.md 已存在/);
+  assert.equal(read(skill + '/SKILL.md'), '本地修改');
+  assert.equal(read('AGENTS.md'), '自定义');
+});
+
+test('updateProject append preserves custom content and limit command rejects extra positionals', t => {
+  const { cwd, run, read } = sandbox(t);
+  assert.equal(run('', '-y', '--limit', '16').status, 0);
+  const generated = documents({ git: false, tasks: false, limit: 16 })['AGENTS.md'];
+  writeFileSync(join(cwd, 'AGENTS.md'), '自定义开头\r\n');
+  const result = updateProject(cwd, { agentsStrategy: 'append' });
+  assert.equal(result.installed, true);
+  assert.ok(result.updated.includes('AGENTS.md'));
+  assert.ok(read('AGENTS.md').startsWith('自定义开头\n\n' + generated));
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 16);
+  const extra = run('', 'limit', '10', '20');
+  assert.equal(extra.status, 1);
+  assert.match(extra.stderr, /用法为 agent-workflow limit/);
+});
+
+test('updateProject refuses symlinked config.json or AGENTS.md before replacing files', t => {
+  for (const target of [skill + '/config.json', 'AGENTS.md']) {
+    const { cwd } = sandbox(t);
+    initialize(cwd);
+    writeFileSync(join(cwd, skill, 'SKILL.md'), '本地修改');
+    rmSync(join(cwd, target));
+    const outside = join(cwd, 'outside-' + target.replaceAll(/[/.]/g, '-'));
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(cwd, target), 'junction');
+    assert.throws(() => updateProject(cwd), /符号链接/);
+    assert.equal(readFileSync(join(cwd, skill, 'SKILL.md'), 'utf8'), '本地修改');
+  }
+});
+
+test('updateProject refuses symlinks before changing files', t => {
+  const { cwd, read } = sandbox(t);
+  initialize(cwd);
+  const before = read(skill + '/SKILL.md');
+  rmSync(join(cwd, skill), { recursive: true });
+  mkdirSync(join(cwd, 'outside'));
+  symlinkSync(join(cwd, 'outside'), join(cwd, '.agents/skills/quota-handoff'), 'junction');
+  assert.throws(() => updateProject(cwd), /符号链接/);
+  assert.equal(readFileSync(new URL('../' + skill + '/SKILL.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n'), before);
+});
+
+test('inspectAgents and updateGlobal behavior', () => {
+  assert.equal(inspectAgents(process.cwd(), documents({ limit: 15 })['AGENTS.md']), 'different');
+  const calls = [];
+  updateGlobal({
+    run: (command, args, options) => {
+      calls.push({ command, args, options });
+      return { status: 0 };
+    },
+  });
+  assert.deepEqual(calls[0].args.slice(-3), ['install', '-g', REPO_URL]);
+  assert.equal(calls[0].options.stdio, 'inherit');
+  assert.throws(() => updateGlobal({ run: () => ({ status: 1 }) }), /无法更新全局/);
+  assert.throws(() => updateGlobal({ run: () => { throw new Error('network'); } }), /无法更新全局/);
 });
 
 test('accepts HTTPS and SSH, rejects options, credentials, unsupported schemes and multi-line input', () => {

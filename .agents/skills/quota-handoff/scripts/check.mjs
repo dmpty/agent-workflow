@@ -1,8 +1,23 @@
-import { lstatSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readAgy, readCodex } from './clients.mjs';
-import { agyLimit, codexLimit } from './limits.mjs';
+import { readAgy, readCodex, readDevin } from './clients.mjs';
+import { agyLimit, codexLimit, DEFAULT_LIMIT, devinLimit, parseLimit } from './limits.mjs';
+
+function loadThreshold() {
+  const file = fileURLToPath(new URL('../config.json', import.meta.url));
+  const entry = lstatSync(file, { throwIfNoEntry: false });
+  if (!entry) return DEFAULT_LIMIT;
+  if (entry.isSymbolicLink() || !entry.isFile()) throw new Error('额度配置文件不可用，请重新安装 quota-handoff。');
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, 'utf8'));
+    return parseLimit(data?.limit);
+  } catch (error) {
+    if (error.message.startsWith('预警线')) throw error;
+    throw new Error('额度配置文件不是有效 JSON，请修复 config.json。');
+  }
+}
 
 function startHandoff(provider, limit) {
   const file = fileURLToPath(new URL('../../../../.docs/handoff.md', import.meta.url));
@@ -13,7 +28,7 @@ function startHandoff(provider, limit) {
   const source = limit.group ? `${provider} (${limit.group})` : provider;
   writeFileSync(file, `# 待接手
 
-${new Date().toISOString()} · ${source} · ${limit.window} 剩余 ${limit.remainingPercent}%
+${new Date().toISOString()} · ${source} · ${limit.window} 剩余 ${limit.remainingPercent}%（预警线 ${limit.threshold}%）
 ${limit.resetAt ? '预计重置时间为 ' + limit.resetAt + '\n' : ''}
 [项目进度](progress.md)
 
@@ -28,10 +43,16 @@ ${limit.resetAt ? '预计重置时间为 ' + limit.resetAt + '\n' : ''}
 
 const [provider, group, ...extra] = process.argv.slice(2);
 try {
-  if (!['codex', 'agy'].includes(provider) || (provider === 'codex' && group !== undefined) || extra.length) {
-    throw new Error('用法为 node check.mjs codex 或 node check.mjs agy [额度组]。');
+  if (!['codex', 'agy', 'devin'].includes(provider) ||
+      (provider !== 'agy' && group !== undefined) || extra.length) {
+    throw new Error('用法为 node check.mjs codex、node check.mjs agy [额度组] 或 node check.mjs devin。');
   }
-  const limit = provider === 'codex' ? codexLimit(await readCodex()) : agyLimit(await readAgy(), group);
+  const threshold = loadThreshold();
+  const limit = provider === 'codex'
+    ? codexLimit(await readCodex(), threshold)
+    : provider === 'agy'
+      ? agyLimit(await readAgy(), group, threshold)
+      : devinLimit(await readDevin(), threshold);
   if (limit.action === 'handoff') {
     process.exitCode = 15;
     try {
