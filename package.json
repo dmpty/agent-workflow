@@ -1,0 +1,25 @@
+{
+  "name": "@dmpty/agent-workflow",
+  "version": "1.0.0",
+  "description": "为新项目生成 AI 协作规则、进度文档和 Codex / agy 额度交接技能",
+  "type": "module",
+  "bin": {
+    "agent-workflow": "bin/agent-workflow.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    ".agents/skills/quota-handoff"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dmpty/agent-workflow.git"
+  },
+  "license": "UNLICENSED"
+}
