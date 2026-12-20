@@ -2,21 +2,20 @@ import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readAgy, readCodex, readDevin } from './clients.mjs';
-import { agyLimit, codexLimit, DEFAULT_LIMIT, devinLimit, parseLimit } from './limits.mjs';
+import { agyLimit, codexLimit, DEFAULT_LIMITS, devinLimit, parseLimits } from './limits.mjs';
 
-function loadThreshold() {
+function loadThresholds() {
   const file = fileURLToPath(new URL('../config.json', import.meta.url));
   const entry = lstatSync(file, { throwIfNoEntry: false });
-  if (!entry) return DEFAULT_LIMIT;
+  if (!entry) return DEFAULT_LIMITS;
   if (entry.isSymbolicLink() || !entry.isFile()) throw new Error('额度配置文件不可用，请重新安装 quota-handoff。');
   let data;
   try {
     data = JSON.parse(readFileSync(file, 'utf8'));
-    return parseLimit(data?.limit);
-  } catch (error) {
-    if (error.message.startsWith('预警线')) throw error;
+  } catch {
     throw new Error('额度配置文件不是有效 JSON，请修复 config.json。');
   }
+  return parseLimits(data);
 }
 
 function startHandoff(provider, limit) {
@@ -47,12 +46,12 @@ try {
       (provider !== 'agy' && group !== undefined) || extra.length) {
     throw new Error('用法为 node check.mjs codex、node check.mjs agy [额度组] 或 node check.mjs devin。');
   }
-  const threshold = loadThreshold();
+  const thresholds = loadThresholds();
   const limit = provider === 'codex'
-    ? codexLimit(await readCodex(), threshold)
+    ? codexLimit(await readCodex(), thresholds)
     : provider === 'agy'
-      ? agyLimit(await readAgy(), group, threshold)
-      : devinLimit(await readDevin(), threshold);
+      ? agyLimit(await readAgy(), group, thresholds)
+      : devinLimit(await readDevin(), thresholds);
   if (limit.action === 'handoff') {
     process.exitCode = 15;
     try {

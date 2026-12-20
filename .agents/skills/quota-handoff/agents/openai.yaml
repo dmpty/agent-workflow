@@ -1,4 +1,4 @@
 interface:
   display_name: "额度感知与交接"
   short_description: "检查 Codex、agy 或 Devin 剩余额度，低于项目配置的预警线时交接"
-  default_prompt: "使用 $quota-handoff 检查当前会话的订阅额度，并在额度不足时交接。预警线见 config.json，可用 agent-workflow limit 调整。"
+  default_prompt: "使用 $quota-handoff 检查当前会话的订阅额度，并在额度不足时交接。周额度与短额度预警线见 config.json，可用 agent-workflow limit <周额度> <短额度> 调整。"

@@ -2,9 +2,9 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { AGENTS_END, AGENTS_START, documents } from './documents.mjs';
-import { DEFAULT_LIMIT, parseLimit } from '../.agents/skills/quota-handoff/scripts/limits.mjs';
+import { DEFAULT_LIMIT, DEFAULT_LIMITS, parseLimit, parseLimits } from '../.agents/skills/quota-handoff/scripts/limits.mjs';
 
-export { DEFAULT_LIMIT, parseLimit };
+export { DEFAULT_LIMIT, DEFAULT_LIMITS, parseLimit, parseLimits };
 export { AGENTS_END, AGENTS_START };
 
 const skill = '.agents/skills/quota-handoff';
@@ -184,19 +184,20 @@ export function initialize(directory, {
   git = false,
   remote,
   tasks = false,
-  limit = DEFAULT_LIMIT,
+  limit,
+  limits,
   agentsStrategy = 'error',
 } = {}) {
   if (remote !== undefined && !validRemote(remote)) {
     throw new Error('请输入有效的 HTTPS 或 SSH 仓库地址，勿包含密码或令牌。');
   }
   validateStrategy(agentsStrategy);
-  const parsedLimit = parseLimit(limit);
+  const parsedLimits = parseLimits(limits ?? limit ?? DEFAULT_LIMITS);
   const root = realpathSync.native(directory);
   const manageGit = git || Boolean(remote);
-  const files = documents({ git: manageGit, remote, tasks, limit: parsedLimit });
+  const files = documents({ git: manageGit, remote, tasks, limits: parsedLimits });
   for (const name of resources) files[`${skill}/${name}`] = resourceContent(name);
-  files[`${skill}/config.json`] = JSON.stringify({ limit: parsedLimit }, null, 2) + '\n';
+  files[`${skill}/config.json`] = JSON.stringify({ weekly: parsedLimits.weekly, short: parsedLimits.short }, null, 2) + '\n';
 
   const writes = [];
   const created = [];
@@ -259,7 +260,7 @@ function readAgents(root) {
   return target.entry ? readFileSync(target.path, 'utf8') : null;
 }
 
-function readConfigLimit(root) {
+function readConfigLimits(root) {
   const target = checkPathSafety(root, `${skill}/config.json`);
   if (!target.entry) return null;
   let data;
@@ -268,7 +269,7 @@ function readConfigLimit(root) {
   } catch {
     throw new Error('额度配置文件不是有效 JSON，请修复 config.json。');
   }
-  return parseLimit(data?.limit);
+  return parseLimits(data);
 }
 
 function agentsConfigText(agents) {
@@ -279,18 +280,18 @@ function agentsConfigText(agents) {
 
 export function detectProjectConfig(directory) {
   const root = realpathSync.native(directory);
-  let limit = readConfigLimit(root);
+  let limits = readConfigLimits(root);
   const agents = readAgents(root);
   const agentsSource = agents === null ? null : agentsConfigText(agents);
-  if (limit === null) {
-    limit = DEFAULT_LIMIT;
-    const match = agentsSource?.match(/低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
-    if (match) {
-      try {
-        limit = parseLimit(match[1]);
-      } catch {
-        limit = DEFAULT_LIMIT;
-      }
+  if (limits === null) {
+    limits = DEFAULT_LIMITS;
+    const dualMatch = agentsSource?.match(/周额度低于\s*(\d+(?:\.\d+)?)%\s*或短额度（5h\/天）低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
+    const legacyMatch = dualMatch ? null : agentsSource?.match(/低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
+    try {
+      if (dualMatch) limits = parseLimits([dualMatch[1], dualMatch[2]]);
+      else if (legacyMatch) limits = parseLimits(legacyMatch[1]);
+    } catch {
+      limits = DEFAULT_LIMITS;
     }
   }
   const tasksTarget = checkPathSafety(root, '.docs/tasks/template.md');
@@ -305,7 +306,7 @@ export function detectProjectConfig(directory) {
       git = true;
     }
   }
-  return { limit, tasks: Boolean(tasksTarget.entry), git, remote };
+  return { limits, tasks: Boolean(tasksTarget.entry), git, remote };
 }
 
 export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
@@ -343,7 +344,7 @@ export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
   }
   if (!configTarget.entry) {
     const path = `${skill}/config.json`;
-    writes.push({ ...configTarget, content: JSON.stringify({ limit: detected.limit }, null, 2) + '\n', create: true });
+    writes.push({ ...configTarget, content: JSON.stringify({ weekly: detected.limits.weekly, short: detected.limits.short }, null, 2) + '\n', create: true });
     created.push(path);
   }
   if (agentsState === 'missing') {
@@ -374,8 +375,8 @@ export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
   return { installed: true, created, updated, skipped, config: detected };
 }
 
-export function setProjectLimit(directory, rawLimit) {
-  const limit = parseLimit(rawLimit);
+export function setProjectLimit(directory, rawWeekly, rawShort) {
+  const limits = rawShort !== undefined ? parseLimits([rawWeekly, rawShort]) : parseLimits(rawWeekly);
   const root = realpathSync.native(directory);
   if (!hasInstalledSkill(root)) {
     throw new Error('当前目录未检测到 quota-handoff 技能，请先运行 agent-workflow 初始化。');
@@ -383,25 +384,26 @@ export function setProjectLimit(directory, rawLimit) {
   const configTarget = checkPathSafety(root, `${skill}/config.json`);
   const agentsTarget = checkPathSafety(root, 'AGENTS.md');
   const updated = [];
-  writeFileSync(configTarget.path, JSON.stringify({ limit }, null, 2) + '\n');
+  writeFileSync(configTarget.path, JSON.stringify({ weekly: limits.weekly, short: limits.short }, null, 2) + '\n');
   updated.push(`${skill}/config.json`);
   if (agentsTarget.entry) {
     const text = readFileSync(agentsTarget.path, 'utf8');
-    const pattern = /低于\s*\d+(?:\.\d+)?%(?=\s*时停止后续任务)/g;
+    const pattern = /周额度低于\s*\d+(?:\.\d+)?%\s*或短额度（5h\/天）低于\s*\d+(?:\.\d+)?%(?=\s*时停止后续任务)|(?:优先看 5 小时剩余额度（无 5 小时窗口时看其他窗口最低值），)?低于\s*\d+(?:\.\d+)?%(?=\s*时停止后续任务)/g;
+    const replacement = `周额度低于 ${limits.weekly}% 或短额度（5h/天）低于 ${limits.short}%`;
     const block = findRawManagedBlock(text);
     let next;
     if (block) {
-      const inner = text.slice(block.start, block.end).replace(pattern, `低于 ${limit}%`);
+      const inner = text.slice(block.start, block.end).replace(pattern, replacement);
       next = text.slice(0, block.start) + inner + text.slice(block.end);
     } else {
-      next = text.replace(pattern, `低于 ${limit}%`);
+      next = text.replace(pattern, replacement);
     }
     if (next !== text) {
       writeFileSync(agentsTarget.path, next);
       updated.push('AGENTS.md');
     }
   }
-  return { limit, updated };
+  return { limits, updated };
 }
 
 export function getProjectLimit(directory) {
@@ -409,7 +411,7 @@ export function getProjectLimit(directory) {
   if (!hasInstalledSkill(root)) {
     throw new Error('当前目录未检测到 quota-handoff 技能，请先运行 agent-workflow 初始化。');
   }
-  return detectProjectConfig(root).limit;
+  return detectProjectConfig(root).limits;
 }
 
 export function npmCommand() {

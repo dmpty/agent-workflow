@@ -1,6 +1,8 @@
 export const DEFAULT_LIMIT = 15;
+export const DEFAULT_LIMITS = Object.freeze({ weekly: DEFAULT_LIMIT, short: DEFAULT_LIMIT });
 
 const invalidLimit = () => new Error('预警线需为大于 0 且小于 100 的数字（例如 15）。');
+const invalidLimits = () => new Error('预警线需为 1 个或 2 个大于 0 且小于 100 的数字（用空格分隔：周额度 短额度，例如 5 10）。');
 
 export function parseLimit(value) {
   let text = value;
@@ -15,30 +17,107 @@ export function parseLimit(value) {
   return number;
 }
 
-// Keep full precision for the threshold. Exactly the threshold is still usable.
-export function select(windows, threshold = DEFAULT_LIMIT) {
-  threshold = parseLimit(threshold);
-  const fiveHour = windows.filter(item => item.window === '5h');
-  const candidates = fiveHour.length ? fiveHour : windows;
-  if (!candidates.length || candidates.some(({ remainingPercent: n }) =>
-    !Number.isFinite(n) || n < 0 || n > 100)) {
-    throw new Error('未取得有效的订阅额度，请检查登录状态与 CLI 版本。');
+export function parseLimits(input) {
+  if (typeof input === 'number') {
+    const n = parseLimit(input);
+    return { weekly: n, short: n };
   }
-  const limit = candidates.reduce((a, b) => a.remainingPercent <= b.remainingPercent ? a : b);
-  return { action: limit.remainingPercent < threshold ? 'handoff' : 'continue', threshold, ...limit };
+  if (typeof input === 'string') {
+    const parts = input.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 1) {
+      const n = parseLimit(parts[0]);
+      return { weekly: n, short: n };
+    }
+    if (parts.length === 2) return { weekly: parseLimit(parts[0]), short: parseLimit(parts[1]) };
+    throw invalidLimits();
+  }
+  if (Array.isArray(input)) {
+    if (input.length === 1) {
+      const n = parseLimit(input[0]);
+      return { weekly: n, short: n };
+    }
+    if (input.length === 2) return { weekly: parseLimit(input[0]), short: parseLimit(input[1]) };
+    throw invalidLimits();
+  }
+  if (input && typeof input === 'object') {
+    const prototype = Object.getPrototypeOf(input);
+    if (prototype !== Object.prototype && prototype !== null) throw invalidLimits();
+    if ('weekly' in input || 'short' in input) {
+      if (input.weekly === undefined || input.short === undefined) throw invalidLimits();
+      return { weekly: parseLimit(input.weekly), short: parseLimit(input.short) };
+    }
+    if ('limit' in input) {
+      const n = parseLimit(input.limit);
+      return { weekly: n, short: n };
+    }
+  }
+  throw invalidLimits();
 }
 
-export function codexLimit(result, threshold = DEFAULT_LIMIT) {
+export function thresholdForWindow(windowName, limits) {
+  const w = typeof windowName === 'string' ? windowName.trim().toLowerCase() : '';
+  const minutes = /^(\d+)m$/.exec(w);
+  const days = /^(\d+)d$/.exec(w);
+  const hours = /^(\d+)h$/.exec(w);
+  if (w === 'weekly' || /week|7d/.test(w) ||
+      (minutes && Number(minutes[1]) >= 10080) ||
+      (days && Number(days[1]) >= 7) ||
+      (hours && Number(hours[1]) >= 168)) {
+    return limits.weekly;
+  }
+  if (w === '5h' || w === 'daily' || w === 'day' || /hour|day/.test(w) ||
+      (minutes && Number(minutes[1]) < 10080) ||
+      (hours && Number(hours[1]) < 168) ||
+      (days && Number(days[1]) < 7)) {
+    return limits.short;
+  }
+  return Math.max(limits.weekly, limits.short);
+}
+
+// Keep full precision. Exactly the threshold is still usable.
+export function select(windows, thresholds = DEFAULT_LIMITS) {
+  const limits = parseLimits(thresholds);
+  if (!windows?.length || windows.some(item =>
+    !Number.isFinite(item?.remainingPercent) || item.remainingPercent < 0 || item.remainingPercent > 100)) {
+    throw new Error('未取得有效的订阅额度，请检查登录状态与 CLI 版本。');
+  }
+  const evaluated = windows.map(item => {
+    const threshold = thresholdForWindow(item.window, limits);
+    const margin = item.remainingPercent - threshold;
+    return { item, threshold, handoff: item.remainingPercent < threshold, margin };
+  });
+  const triggered = evaluated.filter(item => item.handoff);
+  let chosen;
+  if (triggered.length) {
+    chosen = triggered.reduce((a, b) =>
+      a.item.remainingPercent !== b.item.remainingPercent
+        ? (a.item.remainingPercent < b.item.remainingPercent ? a : b)
+        : (a.threshold >= b.threshold ? a : b));
+  } else {
+    chosen = evaluated.reduce((a, b) =>
+      a.margin !== b.margin
+        ? (a.margin < b.margin ? a : b)
+        : (a.item.remainingPercent <= b.item.remainingPercent ? a : b));
+  }
+  return {
+    action: triggered.length ? 'handoff' : 'continue',
+    threshold: chosen.threshold,
+    limits,
+    ...chosen.item,
+  };
+}
+
+export function codexLimit(result, thresholds = DEFAULT_LIMITS) {
   const limits = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits;
   const windows = [limits?.primary, limits?.secondary].filter(Boolean);
   return select(windows.map(({ windowDurationMins: minutes, usedPercent, resetsAt }) => ({
-    window: minutes === 300 ? '5h' : minutes === 10080 ? 'weekly' : minutes ? `${minutes}m` : 'unspecified',
+    window: minutes === 300 ? '5h' : minutes === 1440 ? 'daily' : minutes === 10080 ? 'weekly' : minutes ? `${minutes}m` : 'unspecified',
     remainingPercent: Number.isFinite(usedPercent) ? 100 - usedPercent : NaN,
     resetAt: Number.isFinite(resetsAt) ? new Date(resetsAt * 1000).toISOString() : null,
-  })), threshold);
+  })), thresholds);
 }
 
-export function agyLimit(result, group, threshold = DEFAULT_LIMIT) {
+export function agyLimit(result, group, thresholds = DEFAULT_LIMITS) {
   const groups = result?.command?.data?.groups;
   if (!Array.isArray(groups) || (result.status && result.status !== 'SUCCESS')) {
     throw new Error('agy 未返回订阅额度，请检查登录状态与 agy usage --json。');
@@ -60,7 +139,7 @@ export function agyLimit(result, group, threshold = DEFAULT_LIMIT) {
     }
   }
   if (group && !windows.length) throw new Error('未匹配到 agy 额度组，请核对组名。');
-  return select(windows, threshold);
+  return select(windows, thresholds);
 }
 
 function optionalPercent(object, field) {
@@ -87,7 +166,7 @@ function invalidDevinField() {
   throw new Error('Devin 返回的额度字段无效，请检查 CLI 版本。');
 }
 
-export function devinLimit(result, threshold = DEFAULT_LIMIT) {
+export function devinLimit(result, thresholds = DEFAULT_LIMITS) {
   const planStatus = result?.userStatus?.planStatus;
   if (!planStatus || typeof planStatus !== 'object') {
     throw new Error('Devin 未返回订阅额度，请检查登录状态。');
@@ -115,5 +194,5 @@ export function devinLimit(result, threshold = DEFAULT_LIMIT) {
     }
   }
   if (!windows.length) throw new Error('Devin 未返回可用的日/周额度窗口，请检查订阅类型与登录状态。');
-  return select(windows, threshold);
+  return select(windows, thresholds);
 }

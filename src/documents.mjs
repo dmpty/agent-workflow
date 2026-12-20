@@ -1,3 +1,5 @@
+import { DEFAULT_LIMITS, parseLimits } from '../.agents/skills/quota-handoff/scripts/limits.mjs';
+
 const skill = '.agents/skills/quota-handoff/SKILL.md';
 
 export const AGENTS_START = '<!-- agent-workflow:start -->';
@@ -16,7 +18,8 @@ ${delivery}未经明确授权，不合并分支、改写历史或强制推送。
 }
 
 export function documents(config) {
-  const { git, tasks, limit = 15 } = config;
+  const { git, tasks } = config;
+  const limits = parseLimits(config.limits ?? config.limit ?? DEFAULT_LIMITS);
   const check = git
     ? '查看 `git status -sb` 和近期提交，核对分支、未提交改动与前置成果。'
     : '核对工作区中的实际成果与未完成改动。';
@@ -36,7 +39,7 @@ export function documents(config) {
 
 ## 工作与交付
 
-- 按可独立验证的小任务推进。每完成一个，包括最后一个，都立即按[额度交接技能](${skill})运行当前客户端的检查脚本。优先看 5 小时剩余额度（无 5 小时窗口时看其他窗口最低值），低于 ${limit}% 时停止后续任务，写完交接。
+- 按可独立验证的小任务推进。每完成一个，包括最后一个，都立即按[额度交接技能](${skill})运行当前客户端的检查脚本。周额度低于 ${limits.weekly}% 或短额度（5h/天）低于 ${limits.short}% 时停止后续任务，写完交接。
 - 保留用户原稿，在整理后的文档中链接来源，区分已确认的决定和建议。范围、状态或结论改变时，更新进度和受影响的说明。${notes}
 - 交付时说明变更、实际验证结果、未验证项和阻塞。暂停时写清恢复条件与下一步。
 

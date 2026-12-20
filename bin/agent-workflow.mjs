@@ -10,7 +10,8 @@ import {
   hasInstalledSkill,
   initialize,
   inspectAgents,
-  parseLimit,
+  DEFAULT_LIMITS,
+  parseLimits,
   resolveGlobalBin,
   setProjectLimit,
   updateGlobal,
@@ -19,7 +20,7 @@ import {
 } from '../src/project.mjs';
 
 const help = `agent-workflow [init] [选项]
-agent-workflow limit [数值]
+agent-workflow limit [周额度] [短额度]
 agent-workflow update [--local-only] [选项]
 
 在当前目录生成或更新 AGENTS.md、进度文档和 quota-handoff 技能。
@@ -29,7 +30,7 @@ init 指定以下任意配置选项即跳过提问，未指定的功能默认关
       --git        允许 AI 管理本地 Git 和提交
       --remote URL 允许 AI 提交并推送至 origin，包含 --git
       --tasks      为复杂任务添加独立记录模板
-      --limit N    设置额度预警线百分比（默认 15）
+      --limit 周 [短] 设置额度预警线百分比（默认 15 15；只填一个数值则同时设置两者）
       --agents 方式 已有 AGENTS.md 的处理方式：overwrite、append、skip
       --local-only update 仅更新当前目录，不更新全局工具
   -h, --help       显示帮助
@@ -85,10 +86,10 @@ function parseAgentsOption(value) {
 
 async function askLimit(ask) {
   while (true) {
-    const answer = await ask('额度预警线百分比（回车默认 15）：');
-    if (!answer) return 15;
+    const answer = await ask('额度预警线百分比，空格分隔“周额度 短额度”（回车默认 15 15，例如 5 10）：');
+    if (!answer) return DEFAULT_LIMITS;
     try {
-      return parseLimit(answer);
+      return parseLimits(answer);
     } catch (error) {
       console.log(error.message);
     }
@@ -108,9 +109,9 @@ async function interactiveInit() {
       } while (!validRemote(remote));
     }
     const tasks = await confirm(prompt.ask, '为复杂任务添加独立记录模板吗？');
-    const limit = await askLimit(prompt.ask);
-    const config = { git, remote, tasks, limit };
-    const generated = documents({ git: git || Boolean(remote), remote, tasks, limit })['AGENTS.md'];
+    const limits = await askLimit(prompt.ask);
+    const config = { git, remote, tasks, limits };
+    const generated = documents({ git: git || Boolean(remote), remote, tasks, limits })['AGENTS.md'];
     if (inspectAgents(process.cwd(), generated) === 'different') {
       config.agentsStrategy = await chooseAgentsStrategy(prompt.ask);
     }
@@ -130,9 +131,25 @@ function printSummary(result) {
   }
 }
 
+function normalizeLimitArgs(args) {
+  const normalized = [...args];
+  const value = token => token !== undefined && !token.startsWith('-');
+  for (let index = 0; index < normalized.length; index++) {
+    const arg = normalized[index];
+    if (arg === '--limit' && value(normalized[index + 1]) && value(normalized[index + 2])) {
+      normalized.splice(index + 1, 2, `${normalized[index + 1]} ${normalized[index + 2]}`);
+    } else if (arg.startsWith('--limit=') && arg !== '--limit=' && value(normalized[index + 1])) {
+      normalized[index] = `${arg} ${normalized[index + 1]}`;
+      normalized.splice(index + 1, 1);
+    }
+  }
+  return normalized;
+}
+
 async function initCommand(args) {
+  const normalizedArgs = normalizeLimitArgs(args);
   const { values, positionals } = parseArgs({
-    args,
+    args: normalizedArgs,
     allowPositionals: true,
     options: {
       yes: { type: 'boolean', short: 'y' },
@@ -157,11 +174,11 @@ async function initCommand(args) {
       git: Boolean(values.git),
       remote: values.remote,
       tasks: Boolean(values.tasks),
-      limit: values.limit === undefined ? 15 : parseLimit(values.limit),
+      limits: values.limit === undefined ? DEFAULT_LIMITS : parseLimits(values.limit),
       agentsStrategy: values.agents === undefined ? 'error' : parseAgentsOption(values.agents),
     };
     const generated = documents({
-      git: config.git || Boolean(config.remote), remote: config.remote, tasks: config.tasks, limit: config.limit,
+      git: config.git || Boolean(config.remote), remote: config.remote, tasks: config.tasks, limits: config.limits,
     })['AGENTS.md'];
     if (values.agents === undefined && inspectAgents(process.cwd(), generated) === 'different') {
       if (!process.stdin.isTTY) {
@@ -188,15 +205,17 @@ async function limitCommand(args) {
     options: { help: { type: 'boolean', short: 'h' } },
   });
   if (values.help) return console.log(help);
-  if (positionals.length > 1) throw new Error('用法为 agent-workflow limit [数值]。');
+  if (positionals.length > 2) throw new Error('用法为 agent-workflow limit [周额度] [短额度]（例如 agent-workflow limit 5 10）。');
   if (!positionals.length) {
-    const limit = getProjectLimit(process.cwd());
-    console.log(`当前额度预警线为 ${limit}%。`);
-    console.log('使用 agent-workflow limit <数值> 修改预警线。');
+    const limits = getProjectLimit(process.cwd());
+    console.log(`当前额度预警线：周额度 ${limits.weekly}%，短额度（5h/天）${limits.short}%。`);
+    console.log('使用 agent-workflow limit <周额度> <短额度> 修改预警线（例如 agent-workflow limit 5 10；只填一个数值则同时设置两者）。');
     return;
   }
-  const result = setProjectLimit(process.cwd(), positionals[0]);
-  console.log(`已将额度预警线设置为 ${result.limit}%。`);
+  const result = positionals.length === 2
+    ? setProjectLimit(process.cwd(), positionals[0], positionals[1])
+    : setProjectLimit(process.cwd(), positionals[0]);
+  console.log(`已将额度预警线设置为：周额度 ${result.limits.weekly}%，短额度（5h/天）${result.limits.short}%。`);
   for (const path of result.updated) console.log('已更新', path);
 }
 

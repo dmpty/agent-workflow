@@ -17,9 +17,9 @@ node .agents/skills/quota-handoff/scripts/check.mjs agy
 node .agents/skills/quota-handoff/scripts/check.mjs devin
 ```
 
-agy 已知模型时在命令末尾加额度组，Gemini 用 `gemini`，Claude 或 GPT 用 `3p`，也可传完整组名。未知组时不加参数，取各组中最少的剩余额度。优先判断 5 小时窗口，没有时取其他窗口的最低值。Devin 使用官方 CLI 的只读本地登录凭据查询日/周额度窗口，仅支持按额度窗口计费的订阅。
+agy 已知模型时在命令末尾加额度组，Gemini 用 `gemini`，Claude 或 GPT 用 `3p`，也可传完整组名。未知组时不加参数，检查所有窗口。周额度窗口使用周预警线，5 小时或按天窗口使用短预警线；任一窗口低于对应预警线即交接。Devin 使用官方 CLI 的只读本地登录凭据查询日/周额度窗口，仅支持按额度窗口计费的订阅。
 
-预警线由 `.agents/skills/quota-handoff/config.json` 的 `limit` 百分比控制，默认 15。项目内可用 `agent-workflow limit [数值]` 查看或修改。读取标准输出的 JSON，即使退出码非零也要检查 `action`。
+预警线由 `.agents/skills/quota-handoff/config.json` 的 `weekly` 和 `short` 百分比控制，默认均为 15；旧版 `limit` 单值配置仍可使用。项目内可用 `agent-workflow limit [周额度] [短额度]` 查看或修改，例如 `agent-workflow limit 5 10`；只填一个数值会同时设置两者。读取标准输出的 JSON，即使退出码非零也要检查 `action`。
 
 - `continue`（0）剩余不低于预警线，可继续本轮已授权工作。
 - `handoff`（15）剩余低于预警线，立即停止后续任务，按下节交接。不要启动新验证或等待重置。
