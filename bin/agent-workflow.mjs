@@ -5,9 +5,10 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { documents } from '../src/documents.mjs';
 import {
-  detectProjectConfig,
   getProjectLimit,
+  getProjectStatus,
   hasInstalledSkill,
+  hasManagedAgents,
   initialize,
   inspectAgents,
   DEFAULT_LIMITS,
@@ -20,19 +21,22 @@ import {
 } from '../src/project.mjs';
 
 const help = `agent-workflow [init] [选项]
+agent-workflow status [--offline]
 agent-workflow limit [周额度] [短额度]
 agent-workflow update [--local-only] [选项]
 
-在当前目录生成或更新 AGENTS.md、进度文档和 quota-handoff 技能。
-init 指定以下任意配置选项即跳过提问，未指定的功能默认关闭。
+在当前目录生成或更新 AGENTS.md、进度文档和可选的 quota-handoff 技能。
+init 指定以下任意配置选项即跳过提问；未指定的 Git 和任务模板默认关闭，额度技能默认安装。
 
   -y, --yes        使用默认配置（Git 由用户管理，精简文档）
       --git        允许 AI 管理本地 Git 和提交
       --remote URL 允许 AI 提交并推送至 origin，包含 --git
       --tasks      为复杂任务添加独立记录模板
+      --no-quota   不安装额度感知与交接技能
       --limit 周 [短] 设置额度预警线百分比（默认 15 15；只填一个数值则同时设置两者）
       --agents 方式 已有 AGENTS.md 的处理方式：overwrite、append、skip
       --local-only update 仅更新当前目录，不更新全局工具
+      --offline    status 跳过远程版本检查
   -h, --help       显示帮助
 
 初始化不会提交或推送。`;
@@ -52,11 +56,12 @@ function createPrompt() {
   };
 }
 
-async function confirm(ask, question) {
+async function confirm(ask, question, defaultValue = false) {
   while (true) {
     const answer = (await ask(question + ' [y/n]')).trim().toLowerCase();
+    if (answer === '') return defaultValue;
     if (['y', 'yes', '是'].includes(answer)) return true;
-    if (['', 'n', 'no', '否'].includes(answer)) return false;
+    if (['n', 'no', '否'].includes(answer)) return false;
     console.log('请输入 y 或 n。');
   }
 }
@@ -99,7 +104,7 @@ async function askLimit(ask) {
 async function interactiveInit() {
   const prompt = createPrompt();
   try {
-    console.log(`初始化 ${process.cwd()}\n默认安装额度交接技能。初始化不会提交或推送。`);
+    console.log(`初始化 ${process.cwd()}\n初始化不会提交或推送。`);
     const git = await confirm(prompt.ask, '允许 AI 管理本地 Git 并在验证后提交吗？');
     let remote;
     if (git && await confirm(prompt.ask, '允许 AI 在提交后自动推送当前分支吗？')) {
@@ -109,9 +114,10 @@ async function interactiveInit() {
       } while (!validRemote(remote));
     }
     const tasks = await confirm(prompt.ask, '为复杂任务添加独立记录模板吗？');
-    const limits = await askLimit(prompt.ask);
-    const config = { git, remote, tasks, limits };
-    const generated = documents({ git: git || Boolean(remote), remote, tasks, limits })['AGENTS.md'];
+    const quota = await confirm(prompt.ask, '安装额度感知与交接技能吗？（默认安装）', true);
+    const limits = quota ? await askLimit(prompt.ask) : null;
+    const config = { git, remote, tasks, quota, limits };
+    const generated = documents({ git: git || Boolean(remote), remote, tasks, quota, limits })['AGENTS.md'];
     if (inspectAgents(process.cwd(), generated) === 'different') {
       config.agentsStrategy = await chooseAgentsStrategy(prompt.ask);
     }
@@ -136,6 +142,11 @@ function normalizeLimitArgs(args) {
   const value = token => token !== undefined && !token.startsWith('-');
   for (let index = 0; index < normalized.length; index++) {
     const arg = normalized[index];
+    if (arg === '--') break;
+    if (arg === '--remote' || arg === '--agents') {
+      index++;
+      continue;
+    }
     if (arg === '--limit' && value(normalized[index + 1]) && value(normalized[index + 2])) {
       normalized.splice(index + 1, 2, `${normalized[index + 1]} ${normalized[index + 2]}`);
     } else if (arg.startsWith('--limit=') && arg !== '--limit=' && value(normalized[index + 1])) {
@@ -156,6 +167,7 @@ async function initCommand(args) {
       git: { type: 'boolean' },
       remote: { type: 'string' },
       tasks: { type: 'boolean' },
+      'no-quota': { type: 'boolean' },
       limit: { type: 'string' },
       agents: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
@@ -163,6 +175,7 @@ async function initCommand(args) {
   });
   if (values.help) return console.log(help);
   if (positionals.length) throw new Error('init 不接受位置参数。');
+  if (values['no-quota'] && values.limit !== undefined) throw new Error('--no-quota 与 --limit 不能同时使用。');
   if (values.remote !== undefined && !validRemote(values.remote)) {
     throw new Error('请输入有效的 HTTPS 或 SSH 仓库地址，勿包含密码或令牌。');
   }
@@ -174,11 +187,12 @@ async function initCommand(args) {
       git: Boolean(values.git),
       remote: values.remote,
       tasks: Boolean(values.tasks),
+      quota: !values['no-quota'],
       limits: values.limit === undefined ? DEFAULT_LIMITS : parseLimits(values.limit),
       agentsStrategy: values.agents === undefined ? 'error' : parseAgentsOption(values.agents),
     };
     const generated = documents({
-      git: config.git || Boolean(config.remote), remote: config.remote, tasks: config.tasks, limits: config.limits,
+      git: config.git || Boolean(config.remote), remote: config.remote, tasks: config.tasks, quota: config.quota, limits: config.limits,
     })['AGENTS.md'];
     if (values.agents === undefined && inspectAgents(process.cwd(), generated) === 'different') {
       if (!process.stdin.isTTY) {
@@ -195,7 +209,7 @@ async function initCommand(args) {
   }
   const result = initialize(process.cwd(), config);
   printSummary(result);
-  console.log('协作入口为 AGENTS.md，已安装 quota-handoff。');
+  console.log(config.quota === false ? '协作入口为 AGENTS.md。' : '协作入口为 AGENTS.md，已安装 quota-handoff。');
 }
 
 async function limitCommand(args) {
@@ -217,6 +231,67 @@ async function limitCommand(args) {
     : setProjectLimit(process.cwd(), positionals[0]);
   console.log(`已将额度预警线设置为：周额度 ${result.limits.weekly}%，短额度（5h/天）${result.limits.short}%。`);
   for (const path of result.updated) console.log('已更新', path);
+}
+
+async function statusCommand(args) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      offline: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  });
+  if (values.help) return console.log(help);
+  if (positionals.length) throw new Error('status 不接受位置参数。');
+  const status = await getProjectStatus(process.cwd(), { offline: Boolean(values.offline) });
+  console.log(`工具版本：v${status.toolVersion}`);
+  if (status.remote.skipped) {
+    console.log('远程最新版本：已跳过（--offline）');
+  } else if (!status.remote.ok) {
+    console.log(`远程最新版本：检查失败（${status.remote.error}）`);
+  } else if (status.remote.hasUpdate) {
+    console.log(`远程最新版本：v${status.remote.latestVersion}（发现新版本，可运行 agent-workflow update 升级）`);
+  } else if (status.remote.comparison < 0) {
+    console.log(`远程最新版本：v${status.remote.latestVersion}（当前本地版本更高）`);
+  } else {
+    console.log(`远程最新版本：v${status.remote.latestVersion}（已是最新）`);
+  }
+
+  if (status.project.error) {
+    console.log(`项目状态：检查失败（${status.project.error}）`);
+  } else if (!status.project.initialized) {
+    console.log('项目状态：未初始化（AGENTS.md 未检测到 agent-workflow 标记注释）');
+  } else if (status.project.version === null) {
+    console.log('项目状态：已初始化（AGENTS.md 标记未标注版本，可运行 agent-workflow update --local-only 更新）');
+  } else if (status.project.needsUpdate) {
+    console.log(`项目状态：已初始化（AGENTS.md 标记 v${status.project.version}，落后于当前工具版本，可运行 agent-workflow update --local-only 更新）`);
+  } else if (status.project.aheadOfTool) {
+    console.log(`项目状态：已初始化（AGENTS.md 标记 v${status.project.version}，高于当前工具版本，建议运行 agent-workflow update 升级全局工具）`);
+  } else {
+    console.log(`项目状态：已初始化（AGENTS.md 标记 v${status.project.version}，已是当前工具版本）`);
+  }
+
+  if (status.skill.error) {
+    console.log(`额度感知技能：检查失败（${status.skill.error}）`);
+  } else if (status.skill.installed) {
+    console.log('额度感知技能：已安装（.agents/skills/quota-handoff）');
+  } else {
+    console.log('额度感知技能：未安装');
+  }
+
+  const { limits } = status;
+  if (!limits.enabled) {
+    console.log('额度预警线：未启用（未安装额度感知技能）');
+  } else if (limits.source === 'invalid') {
+    console.log(`额度预警线：配置无效（${limits.error}）`);
+  } else if (limits.source === 'legacy-config') {
+    console.log(`额度预警线：周额度 ${limits.values.weekly}%，短额度（5h/天）${limits.values.short}%（旧版单值配置）`);
+  } else if (limits.source === 'inferred' || limits.source === 'default') {
+    console.log(`额度预警线：周额度 ${limits.values.weekly}%，短额度（5h/天）${limits.values.short}%（未找到 config.json，使用${limits.source === 'inferred' ? '推断值' : '默认值'}）`);
+  } else {
+    console.log(`额度预警线：周额度 ${limits.values.weekly}%，短额度（5h/天）${limits.values.short}%`);
+  }
 }
 
 async function updateCommand(args) {
@@ -245,30 +320,33 @@ async function updateCommand(args) {
     return;
   }
 
-  if (!hasInstalledSkill(process.cwd())) {
-    console.log('当前目录未检测到 quota-handoff 技能，跳过当前目录更新。');
+  if (!hasManagedAgents(process.cwd())) {
+    let skillInstalled = false;
+    try {
+      skillInstalled = hasInstalledSkill(process.cwd());
+    } catch {
+      skillInstalled = false;
+    }
+    console.log(skillInstalled
+      ? '当前目录的 AGENTS.md 未检测到 agent-workflow 标记注释，跳过当前目录更新（旧版项目可运行 agent-workflow 重新初始化并覆盖或追加标记）。'
+      : '当前目录的 AGENTS.md 未检测到 agent-workflow 标记注释，跳过当前目录更新。');
     return;
   }
-  const detected = detectProjectConfig(process.cwd());
-  const generated = documents(detected)['AGENTS.md'];
-  let agentsStrategy = values.agents === undefined ? 'error' : parseAgentsOption(values.agents);
-  if (values.agents === undefined && inspectAgents(process.cwd(), generated) === 'different') {
-    const prompt = createPrompt();
-    try {
-      agentsStrategy = await chooseAgentsStrategy(prompt.ask);
-    } finally {
-      prompt.close();
-    }
-  }
+  const agentsStrategy = values.agents === undefined ? 'error' : parseAgentsOption(values.agents);
   const result = updateProject(process.cwd(), { agentsStrategy });
   printSummary(result);
 }
 
 async function main() {
   const args = process.argv.slice(2);
-  const command = args[0] === 'init' || args[0] === 'limit' || args[0] === 'update' ? args.shift() : 'init';
+  const commands = ['init', 'limit', 'update', 'status'];
+  if (args.length && !args[0].startsWith('-') && !commands.includes(args[0])) {
+    throw new Error(`未知命令：${args[0]}。支持 init、status、limit、update，运行 agent-workflow --help 查看用法。`);
+  }
+  const command = commands.includes(args[0]) ? args.shift() : 'init';
   if (command === 'limit') return await limitCommand(args);
   if (command === 'update') return await updateCommand(args);
+  if (command === 'status') return await statusCommand(args);
   return await initCommand(args);
 }
 

@@ -3,6 +3,7 @@ export const DEFAULT_LIMITS = Object.freeze({ weekly: DEFAULT_LIMIT, short: DEFA
 
 const invalidLimit = () => new Error('预警线需为大于 0 且小于 100 的数字（例如 15）。');
 const invalidLimits = () => new Error('预警线需为 1 个或 2 个大于 0 且小于 100 的数字（用空格分隔：周额度 短额度，例如 5 10）。');
+const cleanPercent = value => Number(value.toPrecision(12));
 
 export function parseLimit(value) {
   let text = value;
@@ -112,7 +113,7 @@ export function codexLimit(result, thresholds = DEFAULT_LIMITS) {
   const windows = [limits?.primary, limits?.secondary].filter(Boolean);
   return select(windows.map(({ windowDurationMins: minutes, usedPercent, resetsAt }) => ({
     window: minutes === 300 ? '5h' : minutes === 1440 ? 'daily' : minutes === 10080 ? 'weekly' : minutes ? `${minutes}m` : 'unspecified',
-    remainingPercent: Number.isFinite(usedPercent) ? 100 - usedPercent : NaN,
+    remainingPercent: Number.isFinite(usedPercent) ? cleanPercent(100 - usedPercent) : NaN,
     resetAt: Number.isFinite(resetsAt) ? new Date(resetsAt * 1000).toISOString() : null,
   })), thresholds);
 }
@@ -133,7 +134,7 @@ export function agyLimit(result, group, thresholds = DEFAULT_LIMITS) {
       windows.push({
         group: name,
         window: bucket.window,
-        remainingPercent: Number.isFinite(fraction) ? fraction * 100 : NaN,
+        remainingPercent: Number.isFinite(fraction) ? cleanPercent(fraction * 100) : NaN,
         resetAt: bucket.reset_time || null,
       });
     }

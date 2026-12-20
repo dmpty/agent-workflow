@@ -1,6 +1,6 @@
 # agent-workflow
 
-在新项目目录运行一次 `agent-workflow`，生成中文 `AGENTS.md`、项目进度文档和 Codex / agy / Devin 共用的额度交接技能。规则只约定协作方式，项目需求、技术选型和架构由项目自己决定。
+在新项目目录运行一次 `agent-workflow`，生成中文 `AGENTS.md`、项目进度文档和可选的 Codex / agy / Devin 共用额度交接技能。规则只约定协作方式，项目需求、技术选型和架构由项目自己决定。
 
 ## 安装与使用
 
@@ -16,7 +16,7 @@ agent-workflow
 
 ### 交互初始化
 
-直接回车采用精简配置，Git 由用户管理。所有 `[y/n]` 提示都使用小写并按大小写不敏感处理，`Y`、`yes`、`N`、`no` 和中文“是/否”均可。选择允许 AI 管理 Git 后，才会询问是否允许自动推送。选择自动推送时，输入不含密码或令牌的 HTTPS 或 SSH 仓库地址。之后选择是否为复杂任务添加记录模板，并输入额度预警线百分比；回车默认 `15 15`，可输入 `5 10`、`5% 10%` 或单值 `10`（同时设置两者）。
+直接回车采用精简配置，Git 由用户管理、不添加任务模板，但会安装默认启用的额度感知与交接技能。所有 `[y/n]` 提示都使用小写并按大小写不敏感处理，`Y`、`yes`、`N`、`no` 和中文“是/否”均可。选择允许 AI 管理 Git 后，才会询问是否允许自动推送。选择自动推送时，输入不含密码或令牌的 HTTPS 或 SSH 仓库地址。之后选择是否为复杂任务添加记录模板、是否安装额度技能（回车默认安装）；安装时输入额度预警线百分比，回车默认 `15 15`，可输入 `5 10`、`5% 10%` 或单值 `10`（同时设置两者）。不安装技能时不会追问预警线，生成的 `AGENTS.md` 也不会引用额度技能或交接文件。
 
 | 选择 | 初始化时执行 | 后续 AI 交付规则 |
 | --- | --- | --- |
@@ -34,11 +34,11 @@ agent-workflow
 
 可按提示输入 `1/2/3`、`o/a/s`、英文或中文选项，大小写不敏感。输入中断时不会留下部分初始化结果。
 
-生成的协作规则由 `<!-- agent-workflow:start -->` 和 `<!-- agent-workflow:end -->` 包裹。之后运行 `init` 或 `update` 时，若文件中有且仅有一对顺序正确的独立标记行，工具会只替换标记内的受管内容并保留标记外的自定义规则，不再询问处理方式；标记缺失、重复或顺序异常时仍按未标记文件处理。
+生成的协作规则由带工具版本的开始标记（当前为 `<!-- agent-workflow:start v1.2.0 -->`）和 `<!-- agent-workflow:end -->` 包裹；旧版无版本的 `<!-- agent-workflow:start -->` 也会被识别并在更新时升级。之后运行 `init` 或 `update` 时，若文件中有且仅有一对顺序正确的独立标记行，工具会只替换标记内的受管内容并保留标记外的自定义规则，不再询问处理方式；标记缺失、重复或顺序异常时仍按未标记文件处理。
 
 ### 跳过提问
 
-`init` 可省略。指定任一配置选项即跳过常规提问，未指定的可选功能默认关闭。
+`init` 可省略。指定任一配置选项即跳过常规提问；未指定的 Git 和任务模板默认关闭，额度技能默认安装。
 
 ```sh
 agent-workflow -y
@@ -48,9 +48,19 @@ agent-workflow --remote git@github.com:owner/repo.git --tasks
 agent-workflow -y --limit 10
 agent-workflow -y --limit 5 10
 agent-workflow init --limit "5 10" --agents append
+agent-workflow init --no-quota
 ```
 
-`--remote` 已包含 `--git`。仓库地址会写入项目规则，认证交给本机 Git。`--limit` 接受一个或两个大于 0 且小于 100 的数字（可带一个百分号）；两个数值按“周额度 短额度”理解，可写成 `--limit 5 10` 或 `--limit "5 10"`，单值同时设置两者。`--agents overwrite|append|skip` 指定已有 `AGENTS.md` 的处理方式，也接受中文“覆盖/追加/跳过”，大小写不敏感。非交互环境没有指定 `--agents` 且 `AGENTS.md` 不同时，命令会失败且不做部分初始化。
+`--remote` 已包含 `--git`。仓库地址会写入项目规则，认证交给本机 Git。默认安装额度感知与交接技能；`--no-quota` 跳过安装，且不能与 `--limit` 同时使用。`--limit` 接受一个或两个大于 0 且小于 100 的数字（可带一个百分号）；两个数值按“周额度 短额度”理解，可写成 `--limit 5 10` 或 `--limit "5 10"`，单值同时设置两者。`--agents overwrite|append|skip` 指定已有 `AGENTS.md` 的处理方式，也接受中文“覆盖/追加/跳过”，大小写不敏感。非交互环境没有指定 `--agents` 且 `AGENTS.md` 不同时，命令会失败且不做部分初始化。
+
+## 查看工具和项目状态
+
+```sh
+agent-workflow status
+agent-workflow status --offline
+```
+
+`status` 显示当前工具版本、远程仓库最新版本、项目 `AGENTS.md` 标记版本是否落后或超前、额度感知技能是否安装，以及当前周额度/短额度预警线来源（新配置、旧版单值配置、从规则推断或默认值）。远程检查失败不会中断本地状态输出；`--offline` 跳过远程版本检查。
 
 ## 查看和修改预警线
 
@@ -75,7 +85,7 @@ agent-workflow update --local-only
 
 默认先从 `git+https://github.com/dmpty/agent-workflow.git` 更新全局安装，再运行新安装版本执行当前目录更新，并把 `--agents` 选择传递下去。`--local-only` 跳过全局更新，只更新当前目录。
 
-目录更新会直接替换 quota-handoff 的 5 个技能资源文件；保留已有 `config.json` 中的 `{ "weekly", "short" }` 或旧版 `{ "limit" }` 预警线，升级旧版项目时若缺失则按 `AGENTS.md` 推断并补建为新格式。`.docs/progress.md`、`.docs/handoff.md`、`.docs/tasks/template.md` 和 Git 配置不会被覆盖。已有 `AGENTS.md` 内容不同时仍按覆盖、追加或跳过处理；生成内容会保留检测到的 Git、远程、任务模板和预警线设置。
+当前目录是否可更新由 `AGENTS.md` 中有效的受管标记判断，而不是由额度技能是否存在判断；未标记或标记异常的目录会跳过且不改动文件。识别到标记后，若项目已安装额度技能，目录更新会直接替换 quota-handoff 的 5 个技能资源文件；保留已有 `config.json` 中的 `{ "weekly", "short" }` 或旧版 `{ "limit" }` 预警线，升级旧版项目时若缺失则按 `AGENTS.md` 推断并补建为新格式。使用 `--no-quota` 初始化的项目只更新受管规则，不会补装技能。`.docs/progress.md`、`.docs/handoff.md`、`.docs/tasks/template.md` 和 Git 配置不会被覆盖。标记内容会升级到当前版本并保留检测到的 Git、远程、任务模板、额度开关和预警线设置；`--agents skip` 或 `overwrite` 仍可控制本次 `AGENTS.md` 写入方式。
 
 ## 项目内的文件
 

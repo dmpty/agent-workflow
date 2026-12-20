@@ -13,7 +13,7 @@ function codexCommand() {
   if (runtime && isAbsolute(runtime) && existsSync(runtime)) return [runtime];
   // Windows npm installs a .cmd shim. Launch its JS entry directly without a shell.
   if (process.platform === 'win32') {
-    for (const dir of process.env.PATH.split(delimiter).filter(isAbsolute)) {
+    for (const dir of (process.env.PATH || '').split(delimiter).filter(isAbsolute)) {
       const exe = join(dir, 'codex.exe');
       if (existsSync(exe)) return [exe];
       const js = join(dir, 'node_modules/@openai/codex/bin/codex.js');
@@ -43,18 +43,24 @@ export function readCodex([command, ...args] = codexCommand()) {
       stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     });
     const lines = createInterface({ input: child.stdout });
-    const timer = setTimeout(() => {
-      reject(new Error('Codex 额度查询超时，请检查网络。'));
+    let settled = false;
+    let timer;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      callback(value);
+    };
+    timer = setTimeout(() => {
+      finish(reject, new Error('Codex 额度查询超时，请检查网络。'));
       child.kill();
     }, timeout);
-    const fail = () => reject(new Error('无法查询 Codex 订阅额度，请检查 CLI、ChatGPT 登录与网络。'));
+    timer.unref?.();
+    const fail = () => finish(reject, new Error('无法查询 Codex 订阅额度，请检查 CLI、ChatGPT 登录与网络。'));
     const send = message => child.stdin.write(JSON.stringify(message) + '\n');
     child.on('error', fail);
     child.stdin.on('error', fail);
-    child.on('close', () => {
-      clearTimeout(timer);
-      fail(); // Has no effect if the reply already settled the promise.
-    });
+    child.on('close', fail);
     lines.on('line', line => {
       let reply;
       try {
@@ -70,7 +76,7 @@ export function readCodex([command, ...args] = codexCommand()) {
         send({ method: 'account/rateLimits/read', id: 2 });
         return;
       } else {
-        resolve(reply.result);
+        finish(resolve, reply.result);
       }
       lines.close();
       child.stdin.end();

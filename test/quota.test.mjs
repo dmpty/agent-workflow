@@ -166,6 +166,22 @@ test('agy checks selected groups and separate window thresholds without rounding
   assert.equal(agyLimit(noFiveHour, 'gemini').remainingPercent, 1);
 });
 
+test('floating-point boundary values compare exactly after cleanup', () => {
+  const codex = codexLimit({
+    rateLimits: { primary: { usedPercent: 85.2, windowDurationMins: 300 } },
+  }, { weekly: 14.8, short: 14.8 });
+  assert.equal(codex.action, 'continue');
+  assert.equal(codex.remainingPercent, 14.8);
+
+  const agyResult = agyLimit({
+    command: { data: { groups: [
+      { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.29 }] },
+    ] } },
+  }, 'gemini', { weekly: 29, short: 29 });
+  assert.equal(agyResult.action, 'continue');
+  assert.equal(agyResult.remainingPercent, 29);
+});
+
 test('devinLimit chooses the lower daily or weekly window and accepts strings or numbers', () => {
   const result = devinLimit(devinResponse({
     dailyQuotaRemainingPercent: '40',

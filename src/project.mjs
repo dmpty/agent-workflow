@@ -1,17 +1,102 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
-import { AGENTS_END, AGENTS_START, documents } from './documents.mjs';
+import {
+  AGENTS_END,
+  AGENTS_START,
+  agentsStartMarker,
+  documents,
+  LEGACY_AGENTS_START,
+  PACKAGE_VERSION,
+} from './documents.mjs';
 import { DEFAULT_LIMIT, DEFAULT_LIMITS, parseLimit, parseLimits } from '../.agents/skills/quota-handoff/scripts/limits.mjs';
 
 export { DEFAULT_LIMIT, DEFAULT_LIMITS, parseLimit, parseLimits };
-export { AGENTS_END, AGENTS_START };
+export { AGENTS_END, AGENTS_START, agentsStartMarker, LEGACY_AGENTS_START, PACKAGE_VERSION };
 
 const skill = '.agents/skills/quota-handoff';
 const resources = ['SKILL.md', 'agents/openai.yaml', 'scripts/check.mjs', 'scripts/clients.mjs', 'scripts/limits.mjs'];
 const strategies = ['error', 'overwrite', 'append', 'skip'];
 
 export const REPO_URL = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).repository.url;
+
+export const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+
+export function compareVersions(a, b) {
+  const left = SEMVER_RE.exec(a);
+  const right = SEMVER_RE.exec(b);
+  if (!left || !right) return null;
+  for (let index = 1; index <= 3; index++) {
+    const difference = Number(left[index]) - Number(right[index]);
+    if (difference) return difference < 0 ? -1 : 1;
+  }
+  const leftPre = left[4];
+  const rightPre = right[4];
+  if (!leftPre && !rightPre) return 0;
+  if (!leftPre) return 1;
+  if (!rightPre) return -1;
+  const leftParts = leftPre.split('.');
+  const rightParts = rightPre.split('.');
+  for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index++) {
+    if (leftParts[index] === undefined) return -1;
+    if (rightParts[index] === undefined) return 1;
+    const x = leftParts[index];
+    const y = rightParts[index];
+    const xNumeric = /^\d+$/.test(x);
+    const yNumeric = /^\d+$/.test(y);
+    if (xNumeric && yNumeric) {
+      const difference = Number(x) - Number(y);
+      if (difference) return difference < 0 ? -1 : 1;
+    } else if (xNumeric) return -1;
+    else if (yNumeric) return 1;
+    else if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+export function remotePackageUrl(repoUrl = REPO_URL) {
+  const text = String(repoUrl || '').replace(/^git\+/, '').replace(/\/$/, '');
+  let match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)$/.exec(text);
+  if (!match) match = /^git@github\.com:([^/]+)\/([^/]+)$/.exec(text);
+  if (!match) return null;
+  const repo = match[2].replace(/\.git$/, '');
+  return `https://raw.githubusercontent.com/${match[1]}/${repo}/main/package.json`;
+}
+
+export async function checkLatestVersion({ repoUrl = REPO_URL, fetchImpl = fetch, timeoutMs = 5000 } = {}) {
+  const url = remotePackageUrl(repoUrl);
+  if (!url) return { ok: false, currentVersion: PACKAGE_VERSION, latestVersion: null, hasUpdate: null, error: '无法解析远程仓库地址。' };
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { accept: 'application/json' },
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      currentVersion: PACKAGE_VERSION,
+      latestVersion: null,
+      hasUpdate: null,
+      error: error?.name === 'TimeoutError' ? '检查超时' : '网络不可用',
+    };
+  }
+  if (!response?.ok) {
+    return { ok: false, currentVersion: PACKAGE_VERSION, latestVersion: null, hasUpdate: null, error: `HTTP ${response?.status}` };
+  }
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    return { ok: false, currentVersion: PACKAGE_VERSION, latestVersion: null, hasUpdate: null, error: '远程版本信息无效' };
+  }
+  if (typeof data?.version !== 'string' || !SEMVER_RE.test(data.version)) {
+    return { ok: false, currentVersion: PACKAGE_VERSION, latestVersion: null, hasUpdate: null, error: '远程版本信息无效' };
+  }
+  const comparison = compareVersions(data.version, PACKAGE_VERSION);
+  return { ok: true, currentVersion: PACKAGE_VERSION, latestVersion: data.version, hasUpdate: comparison > 0, comparison };
+}
 
 export function validRemote(value) {
   if (!value || value.startsWith('-') || /[^a-zA-Z0-9_.~%+@:/-]/.test(value)) return false;
@@ -94,14 +179,20 @@ function normalize(text) {
   return text.replaceAll('\r\n', '\n');
 }
 
+export const START_LINE_RE = /^<!-- agent-workflow:start(?:\s+v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))?\s*-->$/;
+export const START_GLOBAL_RE = /^<!-- agent-workflow:start(?:\s+v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))?\s*-->$/gm;
+export const END_GLOBAL_RE = /^<!-- agent-workflow:end -->$/gm;
+
 export function findManagedBlock(normalizedText) {
-  const starts = [...normalizedText.matchAll(/^<!-- agent-workflow:start -->$/gm)];
-  const ends = [...normalizedText.matchAll(/^<!-- agent-workflow:end -->$/gm)];
+  START_GLOBAL_RE.lastIndex = 0;
+  END_GLOBAL_RE.lastIndex = 0;
+  const starts = [...normalizedText.matchAll(START_GLOBAL_RE)];
+  const ends = [...normalizedText.matchAll(END_GLOBAL_RE)];
   if (starts.length !== 1 || ends.length !== 1) return null;
   const [startMatch] = starts;
   const [endMatch] = ends;
   if (!(startMatch.index < endMatch.index)) return null;
-  return { start: startMatch.index, end: endMatch.index + AGENTS_END.length };
+  return { start: startMatch.index, end: endMatch.index + AGENTS_END.length, version: startMatch[1] ?? null };
 }
 
 export function replaceManagedBlock(existingText, generatedContent) {
@@ -138,7 +229,7 @@ function findRawManagedBlock(text) {
     if (contentEnd > position && text[contentEnd - 1] === '\n') contentEnd--;
     if (contentEnd > position && text[contentEnd - 1] === '\r') contentEnd--;
     const line = text.slice(position, contentEnd);
-    if (line === AGENTS_START) starts.push(position);
+    if (START_LINE_RE.test(line)) starts.push(position);
     if (line === AGENTS_END) ends.push({ index: position, end: contentEnd });
     position = lineEnd;
   }
@@ -169,6 +260,18 @@ export function inspectAgents(directory, generatedContent) {
   return classifyAgentsText(readFileSync(path, 'utf8'), generatedContent).state;
 }
 
+export function inspectProjectMarker(directory) {
+  const root = realpathSync.native(directory);
+  const target = checkPathSafety(root, 'AGENTS.md');
+  if (!target.entry) return { exists: false, managed: false, version: null };
+  const block = findManagedBlock(normalize(readFileSync(target.path, 'utf8')));
+  return { exists: true, managed: Boolean(block), version: block?.version ?? null };
+}
+
+export function hasManagedAgents(directory) {
+  return inspectProjectMarker(directory).managed;
+}
+
 function resourceContent(name) {
   return readFileSync(new URL('../' + skill + '/' + name, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 }
@@ -184,6 +287,7 @@ export function initialize(directory, {
   git = false,
   remote,
   tasks = false,
+  quota = true,
   limit,
   limits,
   agentsStrategy = 'error',
@@ -192,12 +296,15 @@ export function initialize(directory, {
     throw new Error('请输入有效的 HTTPS 或 SSH 仓库地址，勿包含密码或令牌。');
   }
   validateStrategy(agentsStrategy);
-  const parsedLimits = parseLimits(limits ?? limit ?? DEFAULT_LIMITS);
+  const installQuota = Boolean(quota);
+  const parsedLimits = installQuota ? parseLimits(limits ?? limit ?? DEFAULT_LIMITS) : null;
   const root = realpathSync.native(directory);
   const manageGit = git || Boolean(remote);
-  const files = documents({ git: manageGit, remote, tasks, limits: parsedLimits });
-  for (const name of resources) files[`${skill}/${name}`] = resourceContent(name);
-  files[`${skill}/config.json`] = JSON.stringify({ weekly: parsedLimits.weekly, short: parsedLimits.short }, null, 2) + '\n';
+  const files = documents({ git: manageGit, remote, tasks, quota: installQuota, limits: parsedLimits });
+  if (installQuota) {
+    for (const name of resources) files[`${skill}/${name}`] = resourceContent(name);
+    files[`${skill}/config.json`] = JSON.stringify({ weekly: parsedLimits.weekly, short: parsedLimits.short }, null, 2) + '\n';
+  }
 
   const writes = [];
   const created = [];
@@ -272,26 +379,26 @@ function readConfigLimits(root) {
   return parseLimits(data);
 }
 
-function agentsConfigText(agents) {
+function agentsConfigInfo(agents) {
   const normalized = normalize(agents);
   const block = findManagedBlock(normalized);
-  return block ? normalized.slice(block.start, block.end) : agents;
+  return {
+    text: block ? normalized.slice(block.start, block.end) : agents,
+    version: block?.version ?? null,
+  };
 }
 
 export function detectProjectConfig(directory) {
   const root = realpathSync.native(directory);
-  let limits = readConfigLimits(root);
+  const quota = hasInstalledSkill(root);
   const agents = readAgents(root);
-  const agentsSource = agents === null ? null : agentsConfigText(agents);
-  if (limits === null) {
-    limits = DEFAULT_LIMITS;
-    const dualMatch = agentsSource?.match(/周额度低于\s*(\d+(?:\.\d+)?)%\s*或短额度（5h\/天）低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
-    const legacyMatch = dualMatch ? null : agentsSource?.match(/低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
-    try {
-      if (dualMatch) limits = parseLimits([dualMatch[1], dualMatch[2]]);
-      else if (legacyMatch) limits = parseLimits(legacyMatch[1]);
-    } catch {
-      limits = DEFAULT_LIMITS;
+  const agentsInfo = agents === null ? null : agentsConfigInfo(agents);
+  const agentsSource = agentsInfo?.text ?? null;
+  let limits = null;
+  if (quota) {
+    limits = readConfigLimits(root);
+    if (limits === null) {
+      limits = inferLimits(agentsSource).values;
     }
   }
   const tasksTarget = checkPathSafety(root, '.docs/tasks/template.md');
@@ -306,26 +413,23 @@ export function detectProjectConfig(directory) {
       git = true;
     }
   }
-  return { limits, tasks: Boolean(tasksTarget.entry), git, remote };
+  return { quota, limits, tasks: Boolean(tasksTarget.entry), git, remote, version: agentsInfo?.version ?? null };
 }
 
 export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
   validateStrategy(agentsStrategy);
   const root = realpathSync.native(directory);
-  if (!hasInstalledSkill(root)) return { installed: false, created: [], updated: [], skipped: [] };
+  if (!hasManagedAgents(root)) return { installed: false, created: [], updated: [], skipped: [] };
   const detected = detectProjectConfig(root);
-  const generatedAgents = documents(detected)['AGENTS.md'];
+  const generatedAgents = documents({ ...detected, version: PACKAGE_VERSION })['AGENTS.md'];
 
-  const resourceTargets = resources.map(name => ({ name, target: checkPathSafety(root, `${skill}/${name}`) }));
-  const configTarget = checkPathSafety(root, `${skill}/config.json`);
+  const resourceTargets = detected.quota
+    ? resources.map(name => ({ name, target: checkPathSafety(root, `${skill}/${name}`) }))
+    : [];
+  const configTarget = detected.quota ? checkPathSafety(root, `${skill}/config.json`) : null;
   const agentsTarget = checkPathSafety(root, 'AGENTS.md');
-  const agents = !agentsTarget.entry
-    ? { state: 'missing' }
-    : classifyAgentsText(readFileSync(agentsTarget.path, 'utf8'), generatedAgents);
+  const agents = classifyAgentsText(readFileSync(agentsTarget.path, 'utf8'), generatedAgents);
   const agentsState = agents.state;
-  if (agentsState === 'different' && agentsStrategy === 'error') {
-    throw new Error('AGENTS.md 已存在且内容不同，未覆盖。请先选择处理方式。');
-  }
 
   const writes = [];
   const created = [];
@@ -342,31 +446,18 @@ export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
       updated.push(path);
     }
   }
-  if (!configTarget.entry) {
+  if (detected.quota && !configTarget.entry) {
     const path = `${skill}/config.json`;
     writes.push({ ...configTarget, content: JSON.stringify({ weekly: detected.limits.weekly, short: detected.limits.short }, null, 2) + '\n', create: true });
     created.push(path);
   }
-  if (agentsState === 'missing') {
-    writes.push({ ...agentsTarget, content: generatedAgents, create: true });
-    created.push('AGENTS.md');
-  } else if (agentsState === 'managed') {
+  if (agentsState === 'managed') {
     if (agentsStrategy === 'skip') {
       skipped.push('AGENTS.md');
     } else {
       writes.push({
         ...agentsTarget,
         content: agentsStrategy === 'overwrite' ? generatedAgents : agents.managed.replaced,
-      });
-      updated.push('AGENTS.md');
-    }
-  } else if (agentsState === 'different') {
-    if (agentsStrategy === 'skip') {
-      skipped.push('AGENTS.md');
-    } else {
-      writes.push({
-        ...agentsTarget,
-        content: agentsStrategy === 'append' ? mergedAgents(readFileSync(agentsTarget.path, 'utf8'), generatedAgents) : generatedAgents,
       });
       updated.push('AGENTS.md');
     }
@@ -404,6 +495,93 @@ export function setProjectLimit(directory, rawWeekly, rawShort) {
     }
   }
   return { limits, updated };
+}
+
+function inferLimits(agentsSource) {
+  const dualMatch = agentsSource?.match(/周额度低于\s*(\d+(?:\.\d+)?)%\s*或短额度（5h\/天）低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
+  const legacyMatch = dualMatch ? null : agentsSource?.match(/低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
+  try {
+    if (dualMatch) return { values: parseLimits([dualMatch[1], dualMatch[2]]), matched: true };
+    if (legacyMatch) return { values: parseLimits(legacyMatch[1]), matched: true };
+  } catch {
+    return { values: DEFAULT_LIMITS, matched: false };
+  }
+  return { values: DEFAULT_LIMITS, matched: false };
+}
+
+export async function getProjectStatus(directory, { offline = false, fetchImpl, repoUrl, timeoutMs } = {}) {
+  const root = realpathSync.native(directory);
+  let project;
+  try {
+    const marker = inspectProjectMarker(root);
+    const comparison = marker.version ? compareVersions(marker.version, PACKAGE_VERSION) : null;
+    project = {
+      exists: marker.exists,
+      initialized: marker.managed,
+      version: marker.version,
+      needsUpdate: Boolean(marker.managed && (marker.version === null || comparison === -1)),
+      aheadOfTool: Boolean(marker.managed && marker.version && comparison === 1),
+      error: null,
+    };
+  } catch (error) {
+    project = {
+      exists: false,
+      initialized: false,
+      version: null,
+      needsUpdate: false,
+      aheadOfTool: false,
+      error: error.message,
+    };
+  }
+
+  let skillState;
+  try {
+    skillState = { installed: hasInstalledSkill(root), error: null };
+  } catch (error) {
+    skillState = { installed: false, error: error.message };
+  }
+
+  let limits = { enabled: false, values: null, source: 'disabled', error: null };
+  if (skillState.installed) {
+    try {
+      const target = checkPathSafety(root, `${skill}/config.json`);
+      if (target.entry) {
+        let data;
+        try {
+          data = JSON.parse(readFileSync(target.path, 'utf8'));
+        } catch {
+          throw new Error('额度配置文件不是有效 JSON，请修复 config.json。');
+        }
+        try {
+          limits = {
+            enabled: true,
+            values: parseLimits(data),
+            source: data && typeof data === 'object' && ('weekly' in data || 'short' in data) ? 'config' : 'legacy-config',
+            error: null,
+          };
+        } catch (error) {
+          limits = { enabled: true, values: null, source: 'invalid', error: error.message };
+        }
+      } else {
+        const agents = readAgents(root);
+        const agentsSource = agents === null ? null : agentsConfigInfo(agents).text;
+        const inferred = inferLimits(agentsSource);
+        limits = {
+          enabled: true,
+          values: inferred.values,
+          source: inferred.matched ? 'inferred' : 'default',
+          error: null,
+        };
+      }
+    } catch (error) {
+      limits = { enabled: true, values: null, source: 'invalid', error: error.message };
+    }
+  }
+
+  const remote = offline
+    ? { skipped: true, currentVersion: PACKAGE_VERSION }
+    : await checkLatestVersion({ repoUrl, fetchImpl, timeoutMs });
+  return { toolVersion: PACKAGE_VERSION, remote, project, skill: skillState, limits };
 }
 
 export function getProjectLimit(directory) {
