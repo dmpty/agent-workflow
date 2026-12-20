@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import {
   AGENTS_END,
@@ -179,20 +179,76 @@ function normalize(text) {
   return text.replaceAll('\r\n', '\n');
 }
 
-export const START_LINE_RE = /^<!-- agent-workflow:start(?:\s+v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))?\s*-->$/;
-export const START_GLOBAL_RE = /^<!-- agent-workflow:start(?:\s+v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))?\s*-->$/gm;
-export const END_GLOBAL_RE = /^<!-- agent-workflow:end -->$/gm;
+export function parseStartMarker(line) {
+  const prefix = '<!-- agent-workflow:start';
+  if (!line.startsWith(prefix) || !line.endsWith('-->')) return null;
+  const inner = line.slice(prefix.length, -'-->'.length);
+  if (inner !== '' && !/^\s/.test(inner)) return null;
+  const tokens = inner.trim() ? inner.trim().split(/\s+/) : [];
+  let version = null;
+  let index = 0;
+  if (tokens[0]?.startsWith('v') && !tokens[0].includes('=')) {
+    const candidate = tokens[0].slice(1);
+    if (!SEMVER_RE.test(candidate)) return null;
+    version = candidate;
+    index = 1;
+  }
+  const meta = {};
+  for (; index < tokens.length; index++) {
+    const token = tokens[index];
+    const separator = token.indexOf('=');
+    if (separator <= 0) return null;
+    const key = token.slice(0, separator);
+    const value = token.slice(separator + 1);
+    if (Object.hasOwn(meta, key)) return null;
+    if (key === 'git') {
+      if (!['none', 'local', 'remote'].includes(value)) return null;
+      meta.git = value;
+    } else if (key === 'remote') {
+      if (!validRemote(value)) return null;
+      meta.remote = value;
+    } else if (key === 'tasks') {
+      if (!['0', '1'].includes(value)) return null;
+      meta.tasks = value === '1';
+    } else if (key === 'quota') {
+      if (!['0', '1'].includes(value)) return null;
+      meta.quota = value === '1';
+    } else {
+      return null;
+    }
+  }
+  if (meta.remote !== undefined && meta.git && meta.git !== 'remote') return null;
+  return { version, meta };
+}
+
+function scanManagedBlock(text) {
+  const starts = [];
+  const ends = [];
+  let position = 0;
+  while (position < text.length) {
+    const newline = text.indexOf('\n', position);
+    const lineEnd = newline === -1 ? text.length : newline + 1;
+    let contentEnd = lineEnd;
+    if (contentEnd > position && text[contentEnd - 1] === '\n') contentEnd--;
+    if (contentEnd > position && text[contentEnd - 1] === '\r') contentEnd--;
+    const line = text.slice(position, contentEnd);
+    const parsed = parseStartMarker(line);
+    if (parsed) starts.push({ start: position, parsed });
+    if (line === AGENTS_END) ends.push({ start: position, end: contentEnd });
+    position = lineEnd;
+  }
+  if (starts.length !== 1 || ends.length !== 1) return null;
+  if (!(starts[0].start < ends[0].start)) return null;
+  return {
+    start: starts[0].start,
+    end: ends[0].end,
+    version: starts[0].parsed.version,
+    meta: starts[0].parsed.meta,
+  };
+}
 
 export function findManagedBlock(normalizedText) {
-  START_GLOBAL_RE.lastIndex = 0;
-  END_GLOBAL_RE.lastIndex = 0;
-  const starts = [...normalizedText.matchAll(START_GLOBAL_RE)];
-  const ends = [...normalizedText.matchAll(END_GLOBAL_RE)];
-  if (starts.length !== 1 || ends.length !== 1) return null;
-  const [startMatch] = starts;
-  const [endMatch] = ends;
-  if (!(startMatch.index < endMatch.index)) return null;
-  return { start: startMatch.index, end: endMatch.index + AGENTS_END.length, version: startMatch[1] ?? null };
+  return scanManagedBlock(normalizedText);
 }
 
 export function replaceManagedBlock(existingText, generatedContent) {
@@ -219,23 +275,7 @@ function classifyAgentsText(existingText, generatedContent) {
 }
 
 function findRawManagedBlock(text) {
-  const starts = [];
-  const ends = [];
-  let position = 0;
-  while (position < text.length) {
-    const newline = text.indexOf('\n', position);
-    const lineEnd = newline === -1 ? text.length : newline + 1;
-    let contentEnd = lineEnd;
-    if (contentEnd > position && text[contentEnd - 1] === '\n') contentEnd--;
-    if (contentEnd > position && text[contentEnd - 1] === '\r') contentEnd--;
-    const line = text.slice(position, contentEnd);
-    if (START_LINE_RE.test(line)) starts.push(position);
-    if (line === AGENTS_END) ends.push({ index: position, end: contentEnd });
-    position = lineEnd;
-  }
-  if (starts.length !== 1 || ends.length !== 1) return null;
-  if (!(starts[0] < ends[0].index)) return null;
-  return { start: starts[0], end: ends[0].end };
+  return scanManagedBlock(text);
 }
 
 function sameContent(path, content) {
@@ -263,9 +303,9 @@ export function inspectAgents(directory, generatedContent) {
 export function inspectProjectMarker(directory) {
   const root = realpathSync.native(directory);
   const target = checkPathSafety(root, 'AGENTS.md');
-  if (!target.entry) return { exists: false, managed: false, version: null };
+  if (!target.entry) return { exists: false, managed: false, version: null, meta: {} };
   const block = findManagedBlock(normalize(readFileSync(target.path, 'utf8')));
-  return { exists: true, managed: Boolean(block), version: block?.version ?? null };
+  return { exists: true, managed: Boolean(block), version: block?.version ?? null, meta: block?.meta ?? {} };
 }
 
 export function hasManagedAgents(directory) {
@@ -385,6 +425,7 @@ function agentsConfigInfo(agents) {
   return {
     text: block ? normalized.slice(block.start, block.end) : agents,
     version: block?.version ?? null,
+    meta: block?.meta ?? {},
   };
 }
 
@@ -402,18 +443,33 @@ export function detectProjectConfig(directory) {
     }
   }
   const tasksTarget = checkPathSafety(root, '.docs/tasks/template.md');
-  let git = false;
-  let remote;
+  const meta = agentsInfo?.meta ?? {};
+  let proseGit = false;
+  let proseRemote;
   if (agentsSource !== null) {
     const remoteMatch = agentsSource.match(/推送前核对目标为 `([^`]+)`/);
     if (remoteMatch && validRemote(remoteMatch[1])) {
-      git = true;
-      remote = remoteMatch[1];
+      proseGit = true;
+      proseRemote = remoteMatch[1];
     } else if (agentsSource.includes('授权仅限本地提交') || agentsSource.includes('按路径暂存本次交付物和文档')) {
-      git = true;
+      proseGit = true;
     }
   }
-  return { quota, limits, tasks: Boolean(tasksTarget.entry), git, remote, version: agentsInfo?.version ?? null };
+  let git = proseGit;
+  let remote = proseRemote;
+  if (meta.git === 'remote') {
+    git = true;
+    remote = meta.remote && validRemote(meta.remote) ? meta.remote : proseRemote;
+  } else if (meta.git === 'local') {
+    git = true;
+    remote = undefined;
+  } else if (meta.git === 'none') {
+    git = false;
+    remote = undefined;
+  }
+  const tasksExists = Boolean(tasksTarget.entry);
+  const tasks = meta.tasks !== undefined ? meta.tasks && tasksExists : tasksExists;
+  return { quota, limits, tasks, git, remote, version: agentsInfo?.version ?? null };
 }
 
 export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
@@ -464,6 +520,85 @@ export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
   }
   writePlanned(writes);
   return { installed: true, created, updated, skipped, config: detected };
+}
+
+function planManagedAgentsUpdate(agentsTarget, generatedAgents, writes, updated) {
+  const agents = classifyAgentsText(readFileSync(agentsTarget.path, 'utf8'), generatedAgents);
+  if (agents.state !== 'managed') return;
+  writes.push({ ...agentsTarget, content: agents.managed.replaced });
+  updated.push('AGENTS.md');
+}
+
+export function setProjectQuota(directory, enabled, { limit, limits } = {}) {
+  const root = realpathSync.native(directory);
+  if (!hasManagedAgents(root)) {
+    throw new Error('当前目录的 AGENTS.md 未检测到 agent-workflow 标记注释，请先运行 agent-workflow 初始化。');
+  }
+  const detected = detectProjectConfig(root);
+  const agentsTarget = checkPathSafety(root, 'AGENTS.md');
+  const resourceTargets = resources.map(name => ({ name, target: checkPathSafety(root, `${skill}/${name}`) }));
+  const configTarget = checkPathSafety(root, `${skill}/config.json`);
+  const writes = [];
+  const created = [];
+  const updated = [];
+  const removed = [];
+
+  if (enabled) {
+    const explicitLimits = limits !== undefined || limit !== undefined;
+    const targetLimits = explicitLimits
+      ? parseLimits(limits ?? limit)
+      : configTarget.entry
+        ? readConfigLimits(root)
+        : DEFAULT_LIMITS;
+    for (const { name, target } of resourceTargets) {
+      const path = `${skill}/${name}`;
+      const content = resourceContent(name);
+      if (!target.entry) {
+        writes.push({ ...target, content, create: true });
+        created.push(path);
+      } else if (!sameContent(target.path, content)) {
+        writes.push({ ...target, content });
+        updated.push(path);
+      }
+    }
+    const configContent = JSON.stringify({ weekly: targetLimits.weekly, short: targetLimits.short }, null, 2) + '\n';
+    if (!configTarget.entry) {
+      writes.push({ ...configTarget, content: configContent, create: true });
+      created.push(`${skill}/config.json`);
+    } else if (explicitLimits && !sameContent(configTarget.path, configContent)) {
+      writes.push({ ...configTarget, content: configContent });
+      updated.push(`${skill}/config.json`);
+    }
+    const generatedAgents = documents({ ...detected, quota: true, limits: targetLimits, version: PACKAGE_VERSION })['AGENTS.md'];
+    planManagedAgentsUpdate(agentsTarget, generatedAgents, writes, updated);
+    writePlanned(writes);
+    return { enabled: true, limits: targetLimits, created, updated, removed };
+  }
+
+  const generatedAgents = documents({ ...detected, quota: false, limits: null, version: PACKAGE_VERSION })['AGENTS.md'];
+  planManagedAgentsUpdate(agentsTarget, generatedAgents, writes, updated);
+  writePlanned(writes);
+
+  for (const { name, target } of [...resourceTargets, { name: 'config.json', target: configTarget }]) {
+    if (!target.entry) continue;
+    rmSync(target.path);
+    removed.push(`${skill}/${name}`);
+  }
+  for (const directoryName of ['scripts', 'agents', 'quota-handoff', 'skills', '.agents']) {
+    const relative = directoryName === 'scripts' || directoryName === 'agents'
+      ? `${skill}/${directoryName}`
+      : directoryName === 'quota-handoff'
+        ? '.agents/skills/quota-handoff'
+        : directoryName === 'skills'
+          ? '.agents/skills'
+          : '.agents';
+    const path = join(root, ...relative.split('/'));
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry?.isDirectory() && !entry.isSymbolicLink() && readdirSync(path).length === 0) {
+      rmdirSync(path);
+    }
+  }
+  return { enabled: false, limits: null, created, updated, removed };
 }
 
 export function setProjectLimit(directory, rawWeekly, rawShort) {
@@ -590,6 +725,25 @@ export function getProjectLimit(directory) {
     throw new Error('当前目录未检测到 quota-handoff 技能，请先运行 agent-workflow 初始化。');
   }
   return detectProjectConfig(root).limits;
+}
+
+export async function resolveGlobalUpdatePlan({ force = false, checkVersion = checkLatestVersion } = {}) {
+  if (force) return { shouldUpdate: true, reason: 'force', remote: null };
+  const remote = await checkVersion();
+  if (remote.ok && !remote.hasUpdate) {
+    return { shouldUpdate: false, reason: remote.comparison < 0 ? 'ahead' : 'latest', remote };
+  }
+  if (remote.ok && remote.hasUpdate) return { shouldUpdate: true, reason: 'outdated', remote };
+  return { shouldUpdate: true, reason: 'check-failed', remote };
+}
+
+export function resolveProjectCheckScript(directory) {
+  const root = realpathSync.native(directory);
+  const missing = () => new Error('当前目录未检测到 quota-handoff 技能，请先运行 agent-workflow 初始化或运行 agent-workflow quota on 安装。');
+  if (!hasInstalledSkill(root)) throw missing();
+  const target = checkPathSafety(root, `${skill}/scripts/check.mjs`);
+  if (!target.entry) throw missing();
+  return target.path;
 }
 
 export function npmCommand() {

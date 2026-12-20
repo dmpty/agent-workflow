@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   checkLatestVersion,
   compareVersions,
+  detectProjectConfig,
   findManagedBlock,
   getProjectLimit,
   getProjectStatus,
@@ -15,14 +16,17 @@ import {
   initialize,
   inspectAgents,
   inspectProjectMarker,
+  parseStartMarker,
   remotePackageUrl,
   REPO_URL,
+  resolveGlobalUpdatePlan,
   setProjectLimit,
+  setProjectQuota,
   updateGlobal,
   updateProject,
   validRemote,
 } from '../src/project.mjs';
-import { AGENTS_END, AGENTS_START, documents, LEGACY_AGENTS_START, PACKAGE_VERSION } from '../src/documents.mjs';
+import { AGENTS_END, AGENTS_START, agentsStartMarker, documents, LEGACY_AGENTS_START, PACKAGE_VERSION } from '../src/documents.mjs';
 
 const bin = fileURLToPath(new URL('../bin/agent-workflow.mjs', import.meta.url));
 const origin = 'https://example.org/team/project.git';
@@ -609,7 +613,9 @@ test('update --local-only updates a managed no-quota project without installing 
   box.write('AGENTS.md', box.read('AGENTS.md').replace(AGENTS_START, LEGACY_AGENTS_START));
   const result = box.run('', 'update', '--local-only');
   assert.equal(result.status, 0, result.stderr);
-  assert.ok(box.read('AGENTS.md').startsWith(AGENTS_START + '\n'));
+  const marker = parseStartMarker(box.read('AGENTS.md').split('\n')[0]);
+  assert.equal(marker.version, PACKAGE_VERSION);
+  assert.equal(marker.meta.quota, false);
   assert.ok(!box.has('.agents'));
   assert.match(box.read('AGENTS.md'), /按可独立验证的小任务推进，完成后及时验证并同步进度/);
 });
@@ -627,7 +633,7 @@ test('update --local-only skips unmanaged AGENTS.md even when the skill exists',
 });
 
 test('versioned markers, semver comparison and limit rewrites preserve marker versions', t => {
-  assert.equal(AGENTS_START, `<!-- agent-workflow:start v${PACKAGE_VERSION} -->`);
+  assert.equal(AGENTS_START, `<!-- agent-workflow:start v${PACKAGE_VERSION} git=none tasks=0 quota=1 -->`);
   assert.equal(compareVersions('1.2.0', '1.2.0'), 0);
   assert.equal(compareVersions('1.2.0', '1.2.1'), -1);
   assert.equal(compareVersions('1.10.0', '1.2.9'), 1);
@@ -648,7 +654,12 @@ test('versioned markers, semver comparison and limit rewrites preserve marker ve
   initialize(box.cwd);
   setProjectLimit(box.cwd, 8, 9);
   assert.ok(box.read('AGENTS.md').startsWith(AGENTS_START + '\n'));
-  assert.deepEqual(inspectProjectMarker(box.cwd), { exists: true, managed: true, version: PACKAGE_VERSION });
+  assert.deepEqual(inspectProjectMarker(box.cwd), {
+    exists: true,
+    managed: true,
+    version: PACKAGE_VERSION,
+    meta: { git: 'none', tasks: false, quota: true },
+  });
   assert.equal(hasManagedAgents(box.cwd), true);
 });
 
@@ -717,7 +728,7 @@ test('getProjectStatus and status --offline report uninitialized and initialized
   assert.equal(status.limits.source, 'config');
   const cli = box.run('', 'status', '--offline');
   assert.equal(cli.status, 0, cli.stderr);
-  assert.match(cli.stdout, /项目状态：已初始化（AGENTS\.md 标记 v1\.2\.0，已是当前工具版本）/);
+  assert.match(cli.stdout, new RegExp(`项目状态：已初始化（AGENTS\\.md 标记 v${PACKAGE_VERSION.replaceAll('.', '\\.')}，已是当前工具版本）`));
   assert.match(cli.stdout, /额度感知技能：已安装/);
   assert.match(cli.stdout, /额度预警线：周额度 6%，短额度（5h\/天）11%/);
   assert.equal(box.run('', 'status', '--offline', 'extra').status, 1);
@@ -776,11 +787,270 @@ test('getProjectStatus reports marker versions, no-quota, legacy, inferred and i
   assert.match(invalid.run('', 'status', '--offline').stdout, /额度预警线：配置无效/);
 });
 
+test('parseStartMarker parses legacy, version-only and metadata forms strictly', () => {
+  assert.equal(agentsStartMarker('1.2.0'), '<!-- agent-workflow:start v1.2.0 -->');
+  assert.equal(agentsStartMarker({ version: '1.3.0', git: true, remote: origin, tasks: true, quota: false }),
+    `<!-- agent-workflow:start v1.3.0 git=remote remote=${origin} tasks=1 quota=0 -->`);
+  assert.deepEqual(parseStartMarker(LEGACY_AGENTS_START), { version: null, meta: {} });
+  assert.deepEqual(parseStartMarker('<!-- agent-workflow:start v1.2.0 -->'), { version: '1.2.0', meta: {} });
+  const remote = 'git@example.org:team/project.git';
+  assert.deepEqual(parseStartMarker(`<!-- agent-workflow:start v1.3.0 git=remote remote=${remote} tasks=1 quota=0 -->`), {
+    version: '1.3.0',
+    meta: { git: 'remote', remote, tasks: true, quota: false },
+  });
+  assert.deepEqual(parseStartMarker('<!-- agent-workflow:start v1.3.0 git=local tasks=0 quota=1 -->'), {
+    version: '1.3.0',
+    meta: { git: 'local', tasks: false, quota: true },
+  });
+  for (const line of [
+    '<!-- agent-workflow:start v1.2 -->',
+    '<!-- agent-workflow:start vx1.2.0 -->',
+    '<!-- agent-workflow:start v1.2.0 unknown=1 -->',
+    '<!-- agent-workflow:start v1.2.0 git=none git=local -->',
+    '<!-- agent-workflow:start v1.2.0 git=bad -->',
+    '<!-- agent-workflow:start v1.2.0 tasks=2 -->',
+    '<!-- agent-workflow:start v1.2.0 quota=yes -->',
+    '<!-- agent-workflow:start v1.2.0 remote=not-a-url -->',
+    '<!-- agent-workflow:start v1.2.0 git=none remote=https://example.org/x/y.git -->',
+    '<!-- agent-workflow:start v1.2.0 git -->',
+    '<!-- agent-workflow:startx v1.2.0 -->',
+  ]) {
+    assert.equal(parseStartMarker(line), null, line);
+  }
+});
+
+test('detectProjectConfig trusts marker metadata even when managed prose changed', t => {
+  const box = sandbox(t);
+  initialize(box.cwd, { git: true, remote: origin, tasks: true });
+  const marker = box.read('AGENTS.md').split('\n')[0];
+  box.write('AGENTS.md', `${marker}\n完全改写，没有任何 Git 或远程提示。\n${AGENTS_END}\n`);
+  let detected = detectProjectConfig(box.cwd);
+  assert.deepEqual({
+    git: detected.git,
+    remote: detected.remote,
+    tasks: detected.tasks,
+    quota: detected.quota,
+    version: detected.version,
+  }, {
+    git: true,
+    remote: origin,
+    tasks: true,
+    quota: true,
+    version: PACKAGE_VERSION,
+  });
+  rmSync(join(box.cwd, '.docs/tasks/template.md'));
+  detected = detectProjectConfig(box.cwd);
+  assert.equal(detected.tasks, false);
+
+  const local = sandbox(t);
+  initialize(local.cwd, { git: true, tasks: false });
+  const localMarker = local.read('AGENTS.md').split('\n')[0];
+  local.write('AGENTS.md', `${localMarker}\n推送前核对目标为 \`https://example.org/fake.git\`\n${AGENTS_END}\n`);
+  detected = detectProjectConfig(local.cwd);
+  assert.equal(detected.git, true);
+  assert.equal(detected.remote, undefined);
+
+  const none = sandbox(t);
+  initialize(none.cwd);
+  const noneMarker = none.read('AGENTS.md').split('\n')[0];
+  none.write('AGENTS.md', `${noneMarker}\n授权仅限本地提交\n${AGENTS_END}\n`);
+  detected = detectProjectConfig(none.cwd);
+  assert.equal(detected.git, false);
+  assert.equal(detected.remote, undefined);
+});
+
+test('setProjectQuota toggles skill files and marker metadata while preserving project content', t => {
+  const box = sandbox(t);
+  initialize(box.cwd, { tasks: true });
+  box.write('.agents/skills/other-skill/SKILL.md', '其他技能');
+  const managed = box.read('AGENTS.md').trimEnd();
+  box.write('AGENTS.md', `头部规则\n${managed}\n尾部规则\n`);
+
+  const off = setProjectQuota(box.cwd, false);
+  assert.equal(off.enabled, false);
+  assert.deepEqual(off.created, []);
+  assert.deepEqual(off.updated, ['AGENTS.md']);
+  assert.equal(off.removed.length, 6);
+  assert.ok(!box.has('.agents/skills/quota-handoff'));
+  assert.equal(box.read('.agents/skills/other-skill/SKILL.md'), '其他技能');
+  let agents = box.read('AGENTS.md');
+  assert.ok(agents.startsWith('头部规则\n<!-- agent-workflow:start '));
+  assert.ok(agents.endsWith('\n尾部规则\n'));
+  let marker = parseStartMarker(agents.split('\n')[1]);
+  assert.deepEqual(marker.meta, { git: 'none', tasks: true, quota: false });
+  assert.ok(!agents.includes('quota-handoff'));
+
+  const onDefault = setProjectQuota(box.cwd, true);
+  assert.equal(onDefault.enabled, true);
+  assert.deepEqual(onDefault.limits, { weekly: 15, short: 15 });
+  assert.equal(onDefault.created.length, 6);
+  assert.deepEqual(onDefault.updated, ['AGENTS.md']);
+  assert.deepEqual(JSON.parse(box.read(skill + '/config.json')), { weekly: 15, short: 15 });
+
+  const onExplicit = setProjectQuota(box.cwd, true, { limits: ['5', '10'] });
+  assert.deepEqual(onExplicit.limits, { weekly: 5, short: 10 });
+  assert.ok(onExplicit.updated.includes(skill + '/config.json'));
+  assert.deepEqual(JSON.parse(box.read(skill + '/config.json')), { weekly: 5, short: 10 });
+  agents = box.read('AGENTS.md');
+  assert.ok(agents.includes('周额度低于 5% 或短额度（5h/天）低于 10% 时停止后续任务'));
+  marker = parseStartMarker(agents.split('\n')[1]);
+  assert.equal(marker.meta.quota, true);
+
+  const idempotent = setProjectQuota(box.cwd, true);
+  assert.deepEqual({ created: idempotent.created, updated: idempotent.updated, removed: idempotent.removed }, {
+    created: [], updated: [], removed: [],
+  });
+  assert.ok(agents.startsWith('头部规则\n'));
+  assert.ok(box.read('AGENTS.md').endsWith('\n尾部规则\n'));
+  assert.equal(box.read('.agents/skills/other-skill/SKILL.md'), '其他技能');
+});
+
+test('quota CLI views, enables, updates and disables the skill idempotently', t => {
+  const box = sandbox(t);
+  assert.equal(box.run('', '-y', '--no-quota').status, 0);
+  const viewMissing = box.run('', 'quota');
+  assert.equal(viewMissing.status, 0, viewMissing.stderr);
+  assert.match(viewMissing.stdout, /额度感知技能：未安装/);
+  assert.match(viewMissing.stdout, /agent-workflow quota on \[周额度\] \[短额度\] 启用/);
+
+  const on = box.run('', 'quota', 'on', '5', '10');
+  assert.equal(on.status, 0, on.stderr);
+  assert.match(on.stdout, /已创建 .*SKILL\.md/);
+  assert.match(on.stdout, /已启用额度感知技能（周额度 5%，短额度（5h\/天）10%）/);
+  assert.deepEqual(JSON.parse(box.read(skill + '/config.json')), { weekly: 5, short: 10 });
+  assert.equal(parseStartMarker(box.read('AGENTS.md').split('\n')[0]).meta.quota, true);
+
+  const again = box.run('', 'quota', 'on');
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /额度感知技能已启用，无需修改/);
+  const view = box.run('', 'quota');
+  assert.match(view.stdout, /已安装（周额度 5%，短额度（5h\/天）10%）/);
+
+  const off = box.run('', 'quota', 'off');
+  assert.equal(off.status, 0, off.stderr);
+  assert.match(off.stdout, /已移除 .*config\.json/);
+  assert.match(off.stdout, /已关闭额度感知技能/);
+  assert.ok(!box.has('.agents'));
+  assert.equal(parseStartMarker(box.read('AGENTS.md').split('\n')[0]).meta.quota, false);
+  const offAgain = box.run('', 'quota', 'off');
+  assert.match(offAgain.stdout, /额度感知技能未安装，无需修改/);
+  assert.equal(box.run('', 'quota', 'on', '5', '10', '15').status, 1);
+  assert.equal(box.run('', 'quota', 'bad').status, 1);
+});
+
+test('setProjectQuota refuses unmanaged directories and symlinks before changing files', t => {
+  const unmanaged = sandbox(t);
+  assert.throws(() => setProjectQuota(unmanaged.cwd, true), /未检测到 agent-workflow 标记注释/);
+  assert.deepEqual(readdirSync(unmanaged.cwd), []);
+
+  const box = sandbox(t);
+  initialize(box.cwd);
+  const before = box.read('AGENTS.md');
+  rmSync(join(box.cwd, skill), { recursive: true });
+  mkdirSync(join(box.cwd, 'outside'));
+  symlinkSync(join(box.cwd, 'outside'), join(box.cwd, skill), 'junction');
+  assert.throws(() => setProjectQuota(box.cwd, false), /符号链接/);
+  assert.equal(box.read('AGENTS.md'), before);
+});
+
+test('resolveGlobalUpdatePlan covers latest, ahead, outdated, check failure and force', async () => {
+  const remote = (latestVersion, comparison, hasUpdate) => ({
+    ok: true, currentVersion: PACKAGE_VERSION, latestVersion, comparison, hasUpdate,
+  });
+  assert.deepEqual(await resolveGlobalUpdatePlan({ checkVersion: async () => remote(PACKAGE_VERSION, 0, false) }), {
+    shouldUpdate: false,
+    reason: 'latest',
+    remote: remote(PACKAGE_VERSION, 0, false),
+  });
+  assert.equal((await resolveGlobalUpdatePlan({ checkVersion: async () => remote('0.1.0', -1, false) })).reason, 'ahead');
+  assert.equal((await resolveGlobalUpdatePlan({ checkVersion: async () => remote('99.0.0', 1, true) })).reason, 'outdated');
+  const failed = { ok: false, currentVersion: PACKAGE_VERSION, latestVersion: null, hasUpdate: null, error: '网络不可用' };
+  assert.deepEqual(await resolveGlobalUpdatePlan({ checkVersion: async () => failed }), {
+    shouldUpdate: true,
+    reason: 'check-failed',
+    remote: failed,
+  });
+  assert.deepEqual(await resolveGlobalUpdatePlan({ force: true, checkVersion: async () => { throw new Error('must not run'); } }), {
+    shouldUpdate: true,
+    reason: 'force',
+    remote: null,
+  });
+});
+
+test('version flag and status JSON output are machine readable', t => {
+  const box = sandbox(t);
+  for (const flag of ['-v', '--version']) {
+    const result = box.run('', flag);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), `v${PACKAGE_VERSION}`);
+  }
+  const conflict = box.run('', '--version', '--git');
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /--version 不能与其他选项或位置参数同时使用/);
+  assert.equal(box.run('', '-y').status, 0);
+  for (const args of [['status', '--json'], ['status', '--offline', '--json']]) {
+    const result = box.run('', ...args);
+    assert.equal(result.status, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.toolVersion, PACKAGE_VERSION);
+    assert.equal(parsed.project.initialized, true);
+    assert.equal(parsed.skill.installed, true);
+    if (args.includes('--offline')) assert.deepEqual(parsed.remote, { skipped: true, currentVersion: PACKAGE_VERSION });
+  }
+});
+
+test('check CLI forwards provider arguments, output and exit codes', t => {
+  const makeMock = fraction => `
+    export const readAgy = () => ({command: {data: {groups: [
+      {name: 'Gemini Models', buckets: [{id: 'gemini-5h', window: '5h', remaining_fraction: ${fraction}}]},
+    ]}}});
+    export const readCodex = () => ({rateLimits: {primary: {usedPercent: 20, windowDurationMins: 300}}});
+    export const readDevin = () => ({});
+  `;
+  const passing = sandbox(t);
+  assert.equal(passing.run('', '-y').status, 0);
+  passing.write(skill + '/scripts/clients.mjs', makeMock(0.8));
+  const ok = passing.run('', 'check', 'agy', 'gemini');
+  assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+  assert.equal(JSON.parse(ok.stdout).action, 'continue');
+
+  const low = sandbox(t);
+  assert.equal(low.run('', '-y').status, 0);
+  low.write(skill + '/scripts/clients.mjs', makeMock(0.01));
+  const handoff = low.run('', 'check', 'agy', 'gemini');
+  assert.equal(handoff.status, 15, handoff.stderr + handoff.stdout);
+  assert.equal(JSON.parse(handoff.stdout).action, 'handoff');
+  assert.ok(low.has('.docs/handoff.md'));
+
+  const unknown = passing.run('', 'check', 'agy', 'missing-group');
+  assert.equal(unknown.status, 2, unknown.stderr + unknown.stdout);
+  assert.equal(JSON.parse(unknown.stdout).action, 'unknown');
+
+  assert.equal(passing.run('', 'check', 'codex', 'extra').status, 1);
+  assert.equal(passing.run('', 'check', 'bad').status, 1);
+  const missing = sandbox(t);
+  const missingResult = missing.run('', 'check', 'devin');
+  assert.equal(missingResult.status, 1);
+  assert.match(missingResult.stderr, /未检测到 quota-handoff 技能/);
+});
+
+test('check CLI refuses a symlinked project script', t => {
+  const box = sandbox(t);
+  assert.equal(box.run('', '-y').status, 0);
+  const script = join(box.cwd, skill, 'scripts/check.mjs');
+  rmSync(script);
+  mkdirSync(join(box.cwd, 'outside'));
+  symlinkSync(join(box.cwd, 'outside'), script, 'junction');
+  const result = box.run('', 'check', 'agy');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /符号链接/);
+});
+
 test('unknown subcommands and normalizeLimitArgs edge cases fail safely', t => {
   const box = sandbox(t);
   const unknown = box.run('', 'bogus');
   assert.equal(unknown.status, 1);
-  assert.match(unknown.stderr, /未知命令：bogus。支持 init、status、limit、update/);
+  assert.match(unknown.stderr, /未知命令：bogus。支持 init、status、check、quota、limit、update/);
 
   const afterTerminator = sandbox(t).run('', '-y', '--limit', '5', '--', '10');
   assert.equal(afterTerminator.status, 1);

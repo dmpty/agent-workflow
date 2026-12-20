@@ -5,7 +5,15 @@ const skill = '.agents/skills/quota-handoff/SKILL.md';
 
 export const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 export const LEGACY_AGENTS_START = '<!-- agent-workflow:start -->';
-export const agentsStartMarker = (version = PACKAGE_VERSION) => `<!-- agent-workflow:start v${version} -->`;
+export function agentsStartMarker(options = {}) {
+  if (typeof options === 'string') return `<!-- agent-workflow:start v${options} -->`;
+  const { version = PACKAGE_VERSION, git = false, remote, tasks = false, quota = true } = options;
+  const gitMode = remote ? 'remote' : git ? 'local' : 'none';
+  const parts = [`v${version}`, `git=${gitMode}`];
+  if (gitMode === 'remote') parts.push(`remote=${remote}`);
+  parts.push(`tasks=${tasks ? 1 : 0}`, `quota=${quota ? 1 : 0}`);
+  return `<!-- agent-workflow:start ${parts.join(' ')} -->`;
+}
 export const AGENTS_START = agentsStartMarker();
 export const AGENTS_END = '<!-- agent-workflow:end -->';
 
@@ -22,7 +30,7 @@ ${delivery}未经明确授权，不合并分支、改写历史或强制推送。
 }
 
 export function documents(config) {
-  const { git, tasks, quota = true, version = PACKAGE_VERSION } = config;
+  const { git, remote, tasks, quota = true, version = PACKAGE_VERSION } = config;
   const limits = quota ? parseLimits(config.limits ?? config.limit ?? DEFAULT_LIMITS) : null;
   const intake = quota
     ? `1. 先读[项目进度](.docs/progress.md)，检查 \`.docs/handoff.md\` 是否存在。有交接就先读它，按[额度交接技能](${skill})复查额度并处理交接，再继续工作。`
@@ -38,7 +46,13 @@ export function documents(config) {
     : '';
   const scope = git ? '与分支' : '';
   const files = {
-    'AGENTS.md': `${agentsStartMarker(version ?? PACKAGE_VERSION)}
+    'AGENTS.md': `${agentsStartMarker({
+      version: version ?? PACKAGE_VERSION,
+      git: Boolean(git || remote),
+      remote,
+      tasks: Boolean(tasks),
+      quota: Boolean(quota),
+    })}
 # AI 协作约定
 
 ## 每次接手

@@ -1,6 +1,6 @@
 {
   "name": "@dmpty/agent-workflow",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "为新项目生成 AI 协作规则、进度文档和 Codex / agy / Devin 额度交接技能",
   "type": "module",
   "bin": {
@@ -9,7 +9,9 @@
   "files": [
     "bin",
     "src",
-    ".agents/skills/quota-handoff"
+    ".agents/skills/quota-handoff/SKILL.md",
+    ".agents/skills/quota-handoff/agents",
+    ".agents/skills/quota-handoff/scripts"
   ],
   "scripts": {
     "test": "node --test"

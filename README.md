@@ -34,7 +34,7 @@ agent-workflow
 
 可按提示输入 `1/2/3`、`o/a/s`、英文或中文选项，大小写不敏感。输入中断时不会留下部分初始化结果。
 
-生成的协作规则由带工具版本的开始标记（当前为 `<!-- agent-workflow:start v1.2.0 -->`）和 `<!-- agent-workflow:end -->` 包裹；旧版无版本的 `<!-- agent-workflow:start -->` 也会被识别并在更新时升级。之后运行 `init` 或 `update` 时，若文件中有且仅有一对顺序正确的独立标记行，工具会只替换标记内的受管内容并保留标记外的自定义规则，不再询问处理方式；标记缺失、重复或顺序异常时仍按未标记文件处理。
+生成的协作规则由带版本和配置摘要的开始标记（默认形如 `<!-- agent-workflow:start v1.3.0 git=none tasks=0 quota=1 -->`）和 `<!-- agent-workflow:end -->` 包裹；启用远程推送时标记还会记录 `remote=<地址>`。旧版无版本或仅含版本的标记也会被识别并在更新时升级。之后运行 `init` 或 `update` 时，若文件中有且仅有一对顺序正确的独立标记行，工具会只替换标记内的受管内容并保留标记外的自定义规则，不再询问处理方式；标记缺失、重复或顺序异常时仍按未标记文件处理。
 
 ### 跳过提问
 
@@ -56,11 +56,24 @@ agent-workflow init --no-quota
 ## 查看工具和项目状态
 
 ```sh
+agent-workflow --version
 agent-workflow status
 agent-workflow status --offline
+agent-workflow status --offline --json
 ```
 
-`status` 显示当前工具版本、远程仓库最新版本、项目 `AGENTS.md` 标记版本是否落后或超前、额度感知技能是否安装，以及当前周额度/短额度预警线来源（新配置、旧版单值配置、从规则推断或默认值）。远程检查失败不会中断本地状态输出；`--offline` 跳过远程版本检查。
+`--version`（或 `-v`）仅显示工具版本。`status` 显示当前工具版本、远程仓库最新版本、项目 `AGENTS.md` 标记版本是否落后或超前、额度感知技能是否安装，以及当前周额度/短额度预警线来源（新配置、旧版单值配置、从规则推断或默认值）。远程检查失败不会中断本地状态输出；`--offline` 跳过远程版本检查，`--json` 输出完整机器可读状态。
+
+## 启用或关闭额度技能
+
+```sh
+agent-workflow quota
+agent-workflow quota on
+agent-workflow quota on 5 10
+agent-workflow quota off
+```
+
+`quota` 查看安装状态；`quota on` 在已有受管标记的项目中安装或补齐技能，缺省沿用有效 `config.json` 或默认 `15 15`，也可同时指定周额度和短额度预警线；`quota off` 只移除本工具已知的 quota-handoff 文件并把受管规则改写成无额度版本。关闭时会保留 `.agents` 下的其他技能和无关文件，只在目录为空时逐级清理空目录。未初始化的目录不能使用该命令。
 
 ## 查看和修改预警线
 
@@ -79,11 +92,12 @@ agent-workflow limit 10%
 
 ```sh
 agent-workflow update
+agent-workflow update --force
 agent-workflow update --agents skip
 agent-workflow update --local-only
 ```
 
-默认先从 `git+https://github.com/dmpty/agent-workflow.git` 更新全局安装，再运行新安装版本执行当前目录更新，并把 `--agents` 选择传递下去。`--local-only` 跳过全局更新，只更新当前目录。
+默认先检查远程 `package.json` 版本：已经最新或本地版本更高时跳过全局重装，直接更新当前目录；发现新版本或检查失败时才从 `git+https://github.com/dmpty/agent-workflow.git` 更新全局安装，再运行新安装版本执行当前目录更新，并把 `--agents` 选择传递下去。`--force` 跳过版本判断并强制重装全局工具，`--local-only` 跳过全局检查和更新，只更新当前目录。
 
 当前目录是否可更新由 `AGENTS.md` 中有效的受管标记判断，而不是由额度技能是否存在判断；未标记或标记异常的目录会跳过且不改动文件。识别到标记后，若项目已安装额度技能，目录更新会直接替换 quota-handoff 的 5 个技能资源文件；保留已有 `config.json` 中的 `{ "weekly", "short" }` 或旧版 `{ "limit" }` 预警线，升级旧版项目时若缺失则按 `AGENTS.md` 推断并补建为新格式。使用 `--no-quota` 初始化的项目只更新受管规则，不会补装技能。`.docs/progress.md`、`.docs/handoff.md`、`.docs/tasks/template.md` 和 Git 配置不会被覆盖。标记内容会升级到当前版本并保留检测到的 Git、远程、任务模板、额度开关和预警线设置；`--agents skip` 或 `overwrite` 仍可控制本次 `AGENTS.md` 写入方式。
 
@@ -104,15 +118,17 @@ agent-workflow update --local-only
 
 自动检查由 `AGENTS.md` 和 [quota-handoff](.agents/skills/quota-handoff/SKILL.md) 指示 AI 执行。每完成一个可独立验证的小任务，包括最后一个，AI 都应运行当前客户端对应的命令。触发依赖客户端读取并遵循项目规则，工具不会安装后台进程或 Git 钩子。
 
-可以在生成的项目根目录手动运行以下任一命令，**低额度时会创建交接草稿**。
+可以在生成的项目根目录用全局命令运行检查，**低额度时会创建交接草稿**：
 
 ```sh
-node .agents/skills/quota-handoff/scripts/check.mjs codex
-node .agents/skills/quota-handoff/scripts/check.mjs agy gemini
-node .agents/skills/quota-handoff/scripts/check.mjs agy 3p
-node .agents/skills/quota-handoff/scripts/check.mjs agy
-node .agents/skills/quota-handoff/scripts/check.mjs devin
+agent-workflow check codex
+agent-workflow check agy gemini
+agent-workflow check agy 3p
+agent-workflow check agy
+agent-workflow check devin
 ```
+
+也可以不依赖全局命令，直接运行项目内脚本：`node .agents/skills/quota-handoff/scripts/check.mjs <codex|agy|devin> [额度组]`。
 
 - Codex 通过 [App Server](https://developers.openai.com/codex/app-server/) 的 `account/rateLimits/read` 查询本机 CLI 登录账户，将已用百分比换算成剩余百分比。仅有 API Key 时可能无法取得订阅额度。
 - agy 通过 `agy usage --json` 读取模型组。Gemini 对应 `gemini`，Claude 和 GPT 对应 `3p`，也可传完整组名。省略组名时在所有组中保守取值。
