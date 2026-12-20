@@ -1,5 +1,8 @@
 const skill = '.agents/skills/quota-handoff/SKILL.md';
 
+export const AGENTS_START = '<!-- agent-workflow:start -->';
+export const AGENTS_END = '<!-- agent-workflow:end -->';
+
 function gitPolicy({ git, remote }) {
   if (!git) return 'Git 由用户管理。除非另有授权，只做必要的只读检查，不改变仓库、暂存区或远程。';
 
@@ -22,7 +25,8 @@ export function documents(config) {
     : '';
   const scope = git ? '与分支' : '';
   const files = {
-    'AGENTS.md': `# AI 协作约定
+    'AGENTS.md': `${AGENTS_START}
+# AI 协作约定
 
 ## 每次接手
 
@@ -39,6 +43,7 @@ export function documents(config) {
 ## Git
 
 ${gitPolicy(config)}
+${AGENTS_END}
 `,
     '.docs/progress.md': `# 项目进度
 

@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
-import { documents } from './documents.mjs';
+import { AGENTS_END, AGENTS_START, documents } from './documents.mjs';
 import { DEFAULT_LIMIT, parseLimit } from '../.agents/skills/quota-handoff/scripts/limits.mjs';
 
 export { DEFAULT_LIMIT, parseLimit };
+export { AGENTS_END, AGENTS_START };
 
 const skill = '.agents/skills/quota-handoff';
 const resources = ['SKILL.md', 'agents/openai.yaml', 'scripts/check.mjs', 'scripts/clients.mjs', 'scripts/limits.mjs'];
@@ -93,6 +94,59 @@ function normalize(text) {
   return text.replaceAll('\r\n', '\n');
 }
 
+export function findManagedBlock(normalizedText) {
+  const starts = [...normalizedText.matchAll(/^<!-- agent-workflow:start -->$/gm)];
+  const ends = [...normalizedText.matchAll(/^<!-- agent-workflow:end -->$/gm)];
+  if (starts.length !== 1 || ends.length !== 1) return null;
+  const [startMatch] = starts;
+  const [endMatch] = ends;
+  if (!(startMatch.index < endMatch.index)) return null;
+  return { start: startMatch.index, end: endMatch.index + AGENTS_END.length };
+}
+
+export function replaceManagedBlock(existingText, generatedContent) {
+  const normalized = normalize(existingText);
+  const block = findManagedBlock(normalized);
+  if (!block) return null;
+  const replaced = normalized.slice(0, block.start) +
+    generatedContent.trimEnd() +
+    normalized.slice(block.end);
+  return { normalized, replaced, changed: replaced !== normalized };
+}
+
+function classifyAgentsText(existingText, generatedContent) {
+  const normalized = normalize(existingText);
+  if (normalized === generatedContent) return { state: 'same' };
+  const managed = replaceManagedBlock(existingText, generatedContent);
+  if (managed) {
+    return {
+      state: managed.replaced === managed.normalized ? 'same' : 'managed',
+      managed,
+    };
+  }
+  return { state: 'different' };
+}
+
+function findRawManagedBlock(text) {
+  const starts = [];
+  const ends = [];
+  let position = 0;
+  while (position < text.length) {
+    const newline = text.indexOf('\n', position);
+    const lineEnd = newline === -1 ? text.length : newline + 1;
+    let contentEnd = lineEnd;
+    if (contentEnd > position && text[contentEnd - 1] === '\n') contentEnd--;
+    if (contentEnd > position && text[contentEnd - 1] === '\r') contentEnd--;
+    const line = text.slice(position, contentEnd);
+    if (line === AGENTS_START) starts.push(position);
+    if (line === AGENTS_END) ends.push({ index: position, end: contentEnd });
+    position = lineEnd;
+  }
+  if (starts.length !== 1 || ends.length !== 1) return null;
+  if (!(starts[0] < ends[0].index)) return null;
+  return { start: starts[0], end: ends[0].end };
+}
+
 function sameContent(path, content) {
   return normalize(readFileSync(path, 'utf8')) === content;
 }
@@ -112,7 +166,7 @@ export function inspectAgents(directory, generatedContent) {
   const root = realpathSync.native(directory);
   const { entry, path } = checkPathSafety(root, 'AGENTS.md');
   if (!entry) return 'missing';
-  return sameContent(path, generatedContent) ? 'same' : 'different';
+  return classifyAgentsText(readFileSync(path, 'utf8'), generatedContent).state;
 }
 
 function resourceContent(name) {
@@ -157,11 +211,26 @@ export function initialize(directory, {
     }
     if (sameContent(target.path, content)) continue;
     if (path === 'AGENTS.md') {
+      const existing = readFileSync(target.path, 'utf8');
+      const agents = classifyAgentsText(existing, content);
+      if (agents.state === 'same') continue;
+      if (agents.state === 'managed') {
+        if (agentsStrategy === 'skip') {
+          skipped.push(path);
+        } else {
+          writes.push({
+            ...target,
+            content: agentsStrategy === 'overwrite' ? content : agents.managed.replaced,
+          });
+          updated.push(path);
+        }
+        continue;
+      }
       if (agentsStrategy === 'error') throw new Error('AGENTS.md 已存在且内容不同，未覆盖。请先选择处理方式。');
       if (agentsStrategy === 'skip') {
         skipped.push(path);
       } else {
-        writes.push({ ...target, content: agentsStrategy === 'append' ? mergedAgents(readFileSync(target.path, 'utf8'), content) : content });
+        writes.push({ ...target, content: agentsStrategy === 'append' ? mergedAgents(existing, content) : content });
         updated.push(path);
       }
       continue;
@@ -202,13 +271,20 @@ function readConfigLimit(root) {
   return parseLimit(data?.limit);
 }
 
+function agentsConfigText(agents) {
+  const normalized = normalize(agents);
+  const block = findManagedBlock(normalized);
+  return block ? normalized.slice(block.start, block.end) : agents;
+}
+
 export function detectProjectConfig(directory) {
   const root = realpathSync.native(directory);
   let limit = readConfigLimit(root);
   const agents = readAgents(root);
+  const agentsSource = agents === null ? null : agentsConfigText(agents);
   if (limit === null) {
     limit = DEFAULT_LIMIT;
-    const match = agents?.match(/低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
+    const match = agentsSource?.match(/低于\s*(\d+(?:\.\d+)?)%\s*时停止后续任务/);
     if (match) {
       try {
         limit = parseLimit(match[1]);
@@ -220,12 +296,12 @@ export function detectProjectConfig(directory) {
   const tasksTarget = checkPathSafety(root, '.docs/tasks/template.md');
   let git = false;
   let remote;
-  if (agents !== null) {
-    const remoteMatch = agents.match(/推送前核对目标为 `([^`]+)`/);
+  if (agentsSource !== null) {
+    const remoteMatch = agentsSource.match(/推送前核对目标为 `([^`]+)`/);
     if (remoteMatch && validRemote(remoteMatch[1])) {
       git = true;
       remote = remoteMatch[1];
-    } else if (agents.includes('授权仅限本地提交') || agents.includes('按路径暂存本次交付物和文档')) {
+    } else if (agentsSource.includes('授权仅限本地提交') || agentsSource.includes('按路径暂存本次交付物和文档')) {
       git = true;
     }
   }
@@ -242,7 +318,10 @@ export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
   const resourceTargets = resources.map(name => ({ name, target: checkPathSafety(root, `${skill}/${name}`) }));
   const configTarget = checkPathSafety(root, `${skill}/config.json`);
   const agentsTarget = checkPathSafety(root, 'AGENTS.md');
-  const agentsState = !agentsTarget.entry ? 'missing' : sameContent(agentsTarget.path, generatedAgents) ? 'same' : 'different';
+  const agents = !agentsTarget.entry
+    ? { state: 'missing' }
+    : classifyAgentsText(readFileSync(agentsTarget.path, 'utf8'), generatedAgents);
+  const agentsState = agents.state;
   if (agentsState === 'different' && agentsStrategy === 'error') {
     throw new Error('AGENTS.md 已存在且内容不同，未覆盖。请先选择处理方式。');
   }
@@ -270,6 +349,16 @@ export function updateProject(directory, { agentsStrategy = 'error' } = {}) {
   if (agentsState === 'missing') {
     writes.push({ ...agentsTarget, content: generatedAgents, create: true });
     created.push('AGENTS.md');
+  } else if (agentsState === 'managed') {
+    if (agentsStrategy === 'skip') {
+      skipped.push('AGENTS.md');
+    } else {
+      writes.push({
+        ...agentsTarget,
+        content: agentsStrategy === 'overwrite' ? generatedAgents : agents.managed.replaced,
+      });
+      updated.push('AGENTS.md');
+    }
   } else if (agentsState === 'different') {
     if (agentsStrategy === 'skip') {
       skipped.push('AGENTS.md');
@@ -298,7 +387,15 @@ export function setProjectLimit(directory, rawLimit) {
   updated.push(`${skill}/config.json`);
   if (agentsTarget.entry) {
     const text = readFileSync(agentsTarget.path, 'utf8');
-    const next = text.replace(/低于\s*\d+(?:\.\d+)?%(?=\s*时停止后续任务)/g, `低于 ${limit}%`);
+    const pattern = /低于\s*\d+(?:\.\d+)?%(?=\s*时停止后续任务)/g;
+    const block = findRawManagedBlock(text);
+    let next;
+    if (block) {
+      const inner = text.slice(block.start, block.end).replace(pattern, `低于 ${limit}%`);
+      next = text.slice(0, block.start) + inner + text.slice(block.end);
+    } else {
+      next = text.replace(pattern, `低于 ${limit}%`);
+    }
     if (next !== text) {
       writeFileSync(agentsTarget.path, next);
       updated.push('AGENTS.md');

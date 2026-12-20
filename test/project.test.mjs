@@ -15,12 +15,18 @@ import {
   updateProject,
   validRemote,
 } from '../src/project.mjs';
-import { documents } from '../src/documents.mjs';
+import { AGENTS_END, AGENTS_START, documents } from '../src/documents.mjs';
 
 const bin = fileURLToPath(new URL('../bin/agent-workflow.mjs', import.meta.url));
 const origin = 'https://example.org/team/project.git';
 const skill = '.agents/skills/quota-handoff';
 const resources = ['SKILL.md', 'agents/openai.yaml', 'scripts/check.mjs', 'scripts/clients.mjs', 'scripts/limits.mjs'];
+
+function unmanagedGenerated(text) {
+  assert.ok(text.startsWith(AGENTS_START + '\n'));
+  assert.ok(text.endsWith('\n' + AGENTS_END + '\n'));
+  return text.slice(AGENTS_START.length + 1, -('\n' + AGENTS_END + '\n').length) + '\n';
+}
 
 function sandbox(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'workflow test-'));
@@ -44,6 +50,8 @@ test('default setup is usable without git, and can restore a missing helper with
   assert.equal(result.status, 0, result.stderr);
   assert.ok(!has('.git') && !has('.docs/tasks') && !has('.docs/handoff.md'));
   assert.match(read('AGENTS.md'), /Git 由用户管理/);
+  assert.ok(read('AGENTS.md').startsWith(AGENTS_START + '\n# AI 协作约定'));
+  assert.ok(read('AGENTS.md').endsWith('\n' + AGENTS_END + '\n'));
   assert.match(read('AGENTS.md'), /无 5 小时窗口时看其他窗口最低值/);
   assert.equal(JSON.parse(read(skill + '/config.json')).limit, 15);
   const script = skill + '/scripts/limits.mjs';
@@ -122,7 +130,7 @@ test('existing AGENTS.md supports interactive overwrite, append and skip', t => 
       assert.ok(!text.includes('已有规则'));
       assert.match(text, /# AI 协作约定/);
     } else if (expectation === 'append') {
-      assert.ok(text.startsWith('已有规则\n\n# AI 协作约定'));
+      assert.ok(text.startsWith('已有规则\n\n' + AGENTS_START + '\n# AI 协作约定'));
     } else {
       assert.equal(text, '已有规则\r\n');
     }
@@ -139,7 +147,7 @@ test('existing AGENTS.md supports --agents and invalid interactive input retries
   writeFileSync(join(first.cwd, 'AGENTS.md'), '自定义');
   const appended = first.run('', '-y', '--agents', '追加');
   assert.equal(appended.status, 0, appended.stderr);
-  assert.ok(first.read('AGENTS.md').startsWith('自定义\n\n# AI 协作约定'));
+  assert.ok(first.read('AGENTS.md').startsWith('自定义\n\n' + AGENTS_START + '\n# AI 协作约定'));
 
   writeFileSync(join(first.cwd, 'AGENTS.md'), '自定义');
   const skipped = first.run('', '-y', '--agents', 'skip');
@@ -283,7 +291,8 @@ test('update --local-only upgrades a v1 layout and backfills config.json with th
   const { cwd, run, read, has } = sandbox(t);
   assert.equal(run('', '-y', '--limit', '12').status, 0);
   rmSync(join(cwd, skill, 'config.json'));
-  writeFileSync(join(cwd, 'AGENTS.md'), read('AGENTS.md').replace('（无 5 小时窗口时看其他窗口最低值）', ''));
+  const legacyAgents = unmanagedGenerated(read('AGENTS.md')).replace('（无 5 小时窗口时看其他窗口最低值）', '');
+  writeFileSync(join(cwd, 'AGENTS.md'), legacyAgents);
   const result = run('1\n', 'update', '--local-only');
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /请选择 \[1\/2\/3\]/);
@@ -298,7 +307,7 @@ test('update --local-only replaces skill files, preserves project docs and detec
   assert.equal(run('', '--git', '--remote', origin, '--tasks', '--limit', '20').status, 0);
   const customConfig = '{\n  "limit": 10,\n  "projectNote": "保留"\n}\n';
   writeFileSync(join(cwd, skill, 'config.json'), customConfig);
-  writeFileSync(join(cwd, 'AGENTS.md'), read('AGENTS.md').replace('低于 20%', '低于 10%') + '\n本地补充规则\n');
+  writeFileSync(join(cwd, 'AGENTS.md'), unmanagedGenerated(read('AGENTS.md')).replace('低于 20%', '低于 10%') + '\n本地补充规则\n');
   for (const name of resources) writeFileSync(join(cwd, skill, name), '本地修改');
   writeFileSync(join(cwd, '.docs/progress.md'), '项目自己的进度');
   writeFileSync(join(cwd, '.docs/tasks/template.md'), '项目自己的模板');
@@ -388,8 +397,116 @@ test('updateProject refuses symlinks before changing files', t => {
   assert.equal(readFileSync(new URL('../' + skill + '/SKILL.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n'), before);
 });
 
-test('inspectAgents and updateGlobal behavior', () => {
-  assert.equal(inspectAgents(process.cwd(), documents({ limit: 15 })['AGENTS.md']), 'different');
+test('init replaces a managed AGENTS.md block without prompting and preserves outer text', t => {
+  for (const interactive of [false, true]) {
+    const { cwd, run, read } = sandbox(t);
+    writeFileSync(join(cwd, 'AGENTS.md'), `头部规则\n${AGENTS_START}\n旧受管内容\n${AGENTS_END}\n尾部规则\n`);
+    const result = interactive ? run('n\nn\n\n') : run('', '-y', '--limit', '10');
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /请选择 \[1\/2\/3\]/);
+    const limit = interactive ? 15 : 10;
+    const generated = documents({ git: false, tasks: false, limit })['AGENTS.md'];
+    assert.equal(read('AGENTS.md'), `头部规则\n${generated.trimEnd()}\n尾部规则\n`);
+    assert.deepEqual(initialize(cwd, { limit }), { created: [], updated: [], skipped: [], changes: [] });
+  }
+});
+
+test('update replaces only the managed block and detects settings inside it', t => {
+  const { cwd, run, read } = sandbox(t);
+  assert.equal(run('', '--git', '--remote', origin, '--tasks', '--limit', '20').status, 0);
+  rmSync(join(cwd, skill, 'config.json'));
+  const fake = 'https://example.org/fake.git';
+  const stale = read('AGENTS.md').replace('（无 5 小时窗口时看其他窗口最低值）', '').trimEnd();
+  writeFileSync(join(cwd, 'AGENTS.md'), `头部规则\n推送前核对目标为 \`${fake}\`\n${stale}\n尾部规则\n`);
+
+  const result = run('', 'update', '--local-only');
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /请选择 \[1\/2\/3\]/);
+  const generated = documents({ git: true, remote: origin, tasks: true, limit: 20 })['AGENTS.md'];
+  assert.equal(read('AGENTS.md'), `头部规则\n推送前核对目标为 \`${fake}\`\n${generated.trimEnd()}\n尾部规则\n`);
+  assert.equal(JSON.parse(read(skill + '/config.json')).limit, 20);
+
+  const again = run('', 'update', '--local-only');
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /配置已存在，无需修改/);
+});
+
+test('append round trip becomes managed and later updates in place without prompting', t => {
+  const { cwd, run, read } = sandbox(t);
+  writeFileSync(join(cwd, 'AGENTS.md'), '自定义规则\n');
+  assert.equal(run('', '-y', '--agents', 'append').status, 0);
+  writeFileSync(join(cwd, 'AGENTS.md'), read('AGENTS.md').replace('（无 5 小时窗口时看其他窗口最低值）', ''));
+  const result = run('', 'update', '--local-only');
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /请选择 \[1\/2\/3\]/);
+  const agents = read('AGENTS.md');
+  assert.ok(agents.startsWith('自定义规则\n\n' + AGENTS_START));
+  assert.match(agents, /无 5 小时窗口时看其他窗口最低值/);
+});
+
+test('malformed markers remain unmanaged and explicit skip wins over a managed block', t => {
+  const generated = documents({ limit: 15 })['AGENTS.md'];
+  for (const text of [
+    `${AGENTS_START}\n只有开始\n`,
+    `${AGENTS_END}\n反向\n${AGENTS_START}\n`,
+    `${AGENTS_START}\n${AGENTS_START}\n重复\n${AGENTS_END}\n`,
+    `${AGENTS_START}\n重复\n${AGENTS_END}\n${AGENTS_END}\n`,
+  ]) {
+    const { cwd } = sandbox(t);
+    writeFileSync(join(cwd, 'AGENTS.md'), text);
+    assert.equal(inspectAgents(cwd, generated), 'different');
+  }
+
+  const malformed = sandbox(t);
+  const malformedText = `${AGENTS_START}\n只有开始\n`;
+  writeFileSync(join(malformed.cwd, 'AGENTS.md'), malformedText);
+  const failed = malformed.run('', '-y');
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /AGENTS\.md 已存在/);
+  assert.equal(malformed.read('AGENTS.md'), malformedText);
+  assert.deepEqual(readdirSync(malformed.cwd), ['AGENTS.md']);
+
+  const skipped = sandbox(t);
+  assert.equal(skipped.run('', '-y').status, 0);
+  const managedText = `头部\n${AGENTS_START}\n旧内容\n${AGENTS_END}\n尾部\n`;
+  writeFileSync(join(skipped.cwd, 'AGENTS.md'), managedText);
+  const result = updateProject(skipped.cwd, { agentsStrategy: 'skip' });
+  assert.deepEqual(result.skipped, ['AGENTS.md']);
+  assert.equal(skipped.read('AGENTS.md'), managedText);
+
+  const overwritten = sandbox(t);
+  assert.equal(overwritten.run('', '-y').status, 0);
+  writeFileSync(join(overwritten.cwd, 'AGENTS.md'), managedText);
+  assert.ok(updateProject(overwritten.cwd, { agentsStrategy: 'overwrite' }).updated.includes('AGENTS.md'));
+  assert.equal(overwritten.read('AGENTS.md'), generated);
+});
+
+test('setProjectLimit rewrites quota wording only inside a managed block', t => {
+  const { cwd, read } = sandbox(t);
+  initialize(cwd);
+  const generated = documents({ git: false, tasks: false, limit: 15 })['AGENTS.md'];
+  writeFileSync(join(cwd, 'AGENTS.md'), `外部低于 99% 时停止后续任务\n${generated.trimEnd()}\n结尾低于 88% 时停止后续任务\n`);
+  const result = setProjectLimit(cwd, 20);
+  assert.deepEqual(result.updated, [skill + '/config.json', 'AGENTS.md']);
+  const agents = read('AGENTS.md');
+  assert.ok(agents.startsWith('外部低于 99% 时停止后续任务\n'));
+  assert.ok(agents.endsWith('\n结尾低于 88% 时停止后续任务\n'));
+  assert.match(agents, /低于 20% 时停止后续任务/);
+  assert.equal((agents.match(/低于 20% 时停止后续任务/g) || []).length, 1);
+});
+
+test('inspectAgents and updateGlobal behavior', t => {
+  const box = sandbox(t);
+  const generated = documents({ limit: 15 })['AGENTS.md'];
+  assert.equal(inspectAgents(box.cwd, generated), 'missing');
+  box.write('AGENTS.md', '未标记自定义');
+  assert.equal(inspectAgents(box.cwd, generated), 'different');
+  box.write('AGENTS.md', generated);
+  assert.equal(inspectAgents(box.cwd, generated), 'same');
+  box.write('AGENTS.md', `头部\n${generated.trimEnd()}\n尾部\n`);
+  assert.equal(inspectAgents(box.cwd, generated), 'same');
+  box.write('AGENTS.md', `头部\n${generated.trimEnd().replace('（无 5 小时窗口时看其他窗口最低值）', '')}\n尾部\n`);
+  assert.equal(inspectAgents(box.cwd, generated), 'managed');
   const calls = [];
   updateGlobal({
     run: (command, args, options) => {
